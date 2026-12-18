@@ -243,7 +243,6 @@ int picasso_softisp_raw10_to_nv12(
             for (uint32_t dy = 0; dy < 2u; ++dy) {
                 const uint8_t *ra = dy ? row1a : row0a;
                 const uint8_t *rb = dy ? row1b : row0b;
-                uint8_t *yDst = dy ? yDst1 : yDst0;
 
                 for (uint32_t dx = 0; dx < 2u; ++dx) {
                     uint32_t tl = 0u, tr = 0u, bl = 0u, br = 0u;
@@ -305,6 +304,7 @@ int picasso_softisp_raw10_to_nv12(
                     }
                     (void)yVal;
 #else
+                    uint8_t *yDst = dy ? yDst1 : yDst0;
                     yDst[ox + dx] = yVal;
 #endif
                     if (ae && ((ox + dx) & 7u) == 0u && ((oy + dy) & 7u) == 0u) {
