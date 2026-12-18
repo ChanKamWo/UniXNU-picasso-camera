@@ -32,6 +32,9 @@ def main():
     method = re.sub(r'/\* PICASSO_FB_METHOD_HOOK_BEGIN \*/.*?/\* PICASSO_FB_METHOD_HOOK_END \*/\n', '', methods[0], flags=re.S)
     start = source.rfind('#if DEVELOPMENT || DEBUG', 0, source.index('/* Picasso runs iOS 16 IOMobileFramebuffer'))
     helpers = source[start:source.index(methods[0])]
+    helpers = re.sub(r'#if DEVELOPMENT \|\| DEBUG\n/\* Time spent in each user-client method.*?picasso_uc_profile_dump\(void\);.*?\n#endif\n\n', '', helpers, flags=re.S)
+    method = re.sub(r'#if DEVELOPMENT \|\| DEBUG\n\tconst uint64_t picassoCallStart = mach_absolute_time\(\);\n#endif\n', '', method)
+    method = re.sub(r'#if DEVELOPMENT \|\| DEBUG\n\tpicasso_uc_profile_note\([^\n]+\);\n#endif\n', '', method)
     # The host uses a function-pointer fixture; only Mach-O symbol linkage is modeled.
     method = method.replace(' __asm__("_picasso_backlight_power") __attribute__((weak_import))', '')
     method = method.replace('extern IOReturn picasso_backlight_power(IOService *, bool);', '')

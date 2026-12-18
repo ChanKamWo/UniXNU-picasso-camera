@@ -110,6 +110,11 @@ jobs:
           python3 scripts/build-picasso-sb-inject.py \
             package/picasso-springboard/picasso-springboard-probe.m out/picasso/libpicasso-sb.dylib
 
+      - name: Build the Picasso camera plugin (H13ISP.mediacapture + picasso-cam-cli)
+        run: |
+          python3 scripts/build-picasso-camera-plugin.py --output out/picasso/camera
+          ls -lh out/picasso/camera
+
       - name: Prepare authenticated stock touch firmware
         run: |
           python3 scripts/fetch-picasso-touch-firmware.py --output out/picasso/novatek/firmware.bin
@@ -995,6 +1000,7 @@ jobs:
           # copies (.cdr), extracted payload trees and object files stay on runner.
           path: |
             device/out/picasso/boot/**
+            device/out/picasso/camera/**
             device/out/picasso/kernel/kernel.macho
             device/out/picasso/kernel/*.json
             device/out/picasso/kernel/SHA256SUMS

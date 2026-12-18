@@ -49,6 +49,8 @@ def main():
     for phase in ('PRE', 'POST'):
         marker = r'/\* PICASSO_IOS16_ABI_' + phase
         clean = re.sub(marker + r'_BEGIN \*/.*?' + marker + r'_END \*/\n', '', clean, flags=re.S)
+    clean = re.sub(r'#if DEVELOPMENT \|\| DEBUG\n\tconst uint64_t picassoCallStart = mach_absolute_time\(\);\n#endif\n', '', clean)
+    clean = re.sub(r'#if DEVELOPMENT \|\| DEBUG\n\tpicasso_uc_profile_note\([^\n]+\);\n#endif\n', '', clean)
     expected = '''IOReturn
 IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
 {
