@@ -67,7 +67,6 @@ def main():
         clang, '-arch', 'arm64', '-isysroot', sdk, '-miphoneos-version-min=16.0',
         '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
         '-dynamiclib', '-Wl,-install_name,/System/Library/MediaCapture/H13ISP.mediacapture',
-        '-Wl,-undefined,dynamic_lookup',
         *inc,
         str(plugin_dir / 'H13ISPProvider.c'),
         str(plugin_dir / 'PicassoCameraRaw10.c'),
