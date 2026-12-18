@@ -292,7 +292,7 @@ def main():
     objects += bt_objects
     sources += bt_sources
     camera = load(ROOT / 'scripts/build-picasso-camera.py')
-    cam_objects, cam_sources = camera.build(ROOT, platform, record, out)
+    cam_objects, cam_sources = camera.build(ROOT, platform, native, record, out)
     objects += cam_objects
     sources += cam_sources
     sources += [ROOT / 'drivers/NativeNovatekTouch/TouchPublish.h']

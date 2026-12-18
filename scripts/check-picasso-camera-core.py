@@ -40,7 +40,7 @@ def main():
         runs.append(dict(name=name, passed=True, output=run.stdout.strip()))
     inputs = [ROOT / 'drivers/PicassoCamera' / n for n in (
         'PicassoCameraRegs.h', 'PicassoCameraSmmu.h', 'PicassoCameraTlmmCore.h',
-        'PicassoCameraClocksCore.h', 'PicassoCameraCciCore.h')] + [source, Path(__file__)]
+        'PicassoCameraClocksCore.h', 'PicassoCameraCciCore.h', 'PicassoCameraTransport.h')] + [source, Path(__file__)]
     (out / 'results.json').write_text(json.dumps(dict(
         passed=True, scope=__doc__, hardware_tested=False, runs=runs,
         inputs={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},

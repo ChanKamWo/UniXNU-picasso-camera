@@ -10,6 +10,21 @@
 #include "PicassoCameraTlmmCore.h"
 #include "PicassoCameraClocksCore.h"
 #include "PicassoCameraCciCore.h"
+#include "PicassoCameraTransport.h"
+
+static_assert(sizeof(PicassoCameraSensorInfo) == 64u, "SensorInfo ABI size");
+static_assert(sizeof(PicassoCameraInfoResp) == 224u, "InfoResp ABI size");
+static_assert(sizeof(PicassoCameraStartReq) == 24u, "StartReq ABI size");
+static_assert(sizeof(PicassoCameraStartResp) == 32u, "StartResp ABI size");
+static_assert(sizeof(PicassoCameraDequeueReq) == 8u, "DequeueReq ABI size");
+static_assert(sizeof(PicassoCameraDequeueResp) == 56u, "DequeueResp ABI size");
+static_assert(sizeof(PicassoCameraReleaseReq) == 8u, "ReleaseReq ABI size");
+static_assert(sizeof(PicassoCameraStatusResp) == 56u, "StatusResp ABI size");
+static_assert(sizeof(PicassoCameraAeReq) == 8u, "AeReq ABI size");
+static_assert(sizeof(PicassoCameraFocusReq) == 8u, "FocusReq ABI size");
+static_assert(sizeof(PicassoCameraFlashReq) == 16u, "FlashReq ABI size");
+static_assert(sizeof(PicassoCameraFlashResp) == 16u, "FlashResp ABI size");
+static_assert(sizeof(PicassoCameraTraceReq) == 48u, "TraceReq ABI size");
 
 using namespace picasso_camera;
 
@@ -325,6 +340,27 @@ void test_cci() {
     assert(cci_read_reg16(io, 0u, 0x1au, 0x0016u, dummy, 2u) == kCciErrNack);
 }
 
+void test_transport_abi() {
+    assert(kPicassoCameraAbiVersion == 1u);
+    assert(kPicassoCameraMaxRingSlots == 4u);
+    assert(kPicassoSensorRearUltraWide == 0u);
+    assert(kPicassoSensorFront == 1u);
+    assert(kPicassoSensorRearWide == 2u);
+    assert(kPicassoSensorCount == 3u);
+    const uint32_t selectors[] = {
+        kPicassoCamSelGetInfo, kPicassoCamSelStartStream, kPicassoCamSelStopStream,
+        kPicassoCamSelDequeueFrame, kPicassoCamSelReleaseFrame, kPicassoCamSelGetStatus,
+        kPicassoCamSelSetAe, kPicassoCamSelSetFocus, kPicassoCamSelSetFlash,
+        kPicassoCamSelGetFlashStatus, kPicassoCamSelTrace,
+    };
+    assert(sizeof(selectors) / sizeof(selectors[0]) == 11u);
+    for (uint32_t i = 0; i < 11u; ++i) {
+        assert(selectors[i] == i);
+    }
+    assert(offsetof(PicassoCameraDequeueResp, timestampNs) == 48u);
+    assert(offsetof(PicassoCameraInfoResp, sensors) == 32u);
+}
+
 }  // namespace
 
 int main() {
@@ -332,6 +368,7 @@ int main() {
     test_tlmm();
     test_clocks();
     test_cci();
-    printf("PASS: PicassoCameraCore host tests (SMMU, TLMM, CAMCC, CCI all passed)\n");
+    test_transport_abi();
+    printf("PASS: PicassoCameraCore host tests (SMMU, TLMM, CAMCC, CCI, Transport ABI all passed)\n");
     return 0;
 }
