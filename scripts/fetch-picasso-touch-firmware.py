@@ -23,15 +23,20 @@ def main():
     elif args.source:
         data = args.source.read_bytes()
     else:
-        request = urllib.request.Request(firmware.URL, headers={'User-Agent': 'UniXNU-picasso'})
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                data = response.read(firmware.SIZE + 1)
-        except Exception as exc:
+        if not hasattr(firmware, 'URL'):
             if not BUNDLED.exists():
-                raise
-            print('touch firmware download failed (%s); using verified bundled copy' % exc)
+                raise FileNotFoundError(f'Bundled touch firmware missing: {BUNDLED}')
             data = BUNDLED.read_bytes()
+        else:
+            request = urllib.request.Request(firmware.URL, headers={'User-Agent': 'UniXNU-picasso'})
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    data = response.read(firmware.SIZE + 1)
+            except Exception as exc:
+                if not BUNDLED.exists():
+                    raise
+                print('touch firmware download failed (%s); using verified bundled copy' % exc)
+                data = BUNDLED.read_bytes()
     result = firmware.verify(data)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if not args.output.exists():
