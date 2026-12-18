@@ -1,0 +1,23 @@
+name: Build Picasso Camera Plugin (H13ISP.mediacapture)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build H13ISP.mediacapture + picasso-cam-cli + camera.addon
+        run: |
+          python3 scripts/build-picasso-camera-plugin.py --output out/picasso/camera
+          ls -lh out/picasso/camera
+
+      - name: Upload camera plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: picasso-camera-plugin
+          path: out/picasso/camera/**
+          retention-days: 7

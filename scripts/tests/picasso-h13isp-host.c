@@ -69,8 +69,8 @@ struct MockCFObj {
     int32_t numI32;
     float numF;
     int isFloat;
-    const void *items[16];
-    const void *keys[16];
+    const void *items[48];
+    const void *keys[48];
     int32_t count;
     const struct MockCMBaseVTable *vt;
     void *derived;
@@ -93,14 +93,14 @@ const int kCFTypeDictionaryValueCallBacks = 1;
 const CFStringRef kCVPixelBufferIOSurfacePropertiesKey = &gIoSurfKey;
 const CMTime kCMTimeInvalid = {0, 0, 0, 0};
 
-static struct MockCFObj gCfStrPool[64];
+static struct MockCFObj gCfStrPool[128];
 static uint32_t gCfStrPoolCount = 0;
 
 CFStringRef picasso_mock_cfstr(const char *s) {
     for (uint32_t i = 0; i < gCfStrPoolCount; ++i) {
         if (strcmp(gCfStrPool[i].str, s) == 0) return &gCfStrPool[i];
     }
-    assert(gCfStrPoolCount < 64u);
+    assert(gCfStrPoolCount < 128u);
     struct MockCFObj *o = &gCfStrPool[gCfStrPoolCount++];
     memset(o, 0, sizeof(*o));
     o->kind = kCfStr;
@@ -154,6 +154,16 @@ int CFEqual(CFTypeRef a, CFTypeRef b) {
     return 0;
 }
 
+int CFStringGetCString(CFStringRef str, char *buffer, CFIndex bufferSize, uint32_t encoding) {
+    (void)encoding;
+    if (!str || str->kind != kCfStr || !buffer || bufferSize <= 0) return 0;
+    size_t len = strlen(str->str);
+    if (len >= (size_t)bufferSize) len = (size_t)bufferSize - 1u;
+    memcpy(buffer, str->str, len);
+    buffer[len] = '\0';
+    return 1;
+}
+
 CFNumberRef CFNumberCreate(CFAllocatorRef alloc, int theType, const void *valuePtr) {
     (void)alloc;
     struct MockCFObj *o = (struct MockCFObj *)calloc(1, sizeof(*o));
@@ -187,7 +197,7 @@ CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef alloc, CFIndex capacity, c
 }
 
 void CFArrayAppendValue(CFMutableArrayRef arr, const void *val) {
-    assert(arr->count < 16);
+    assert(arr->count < 48);
     arr->items[arr->count++] = CFRetain(val);
 }
 
@@ -203,7 +213,7 @@ CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex c
 }
 
 void CFDictionarySetValue(CFMutableDictionaryRef d, const void *k, const void *v) {
-    assert(d->count < 16);
+    assert(d->count < 48);
     d->keys[d->count] = CFRetain(k);
     d->items[d->count] = CFRetain(v);
     d->count++;
@@ -249,6 +259,25 @@ OSStatus CMVideoFormatDescriptionCreateForImageBuffer(CFAllocatorRef alloc, CVPi
     o->refCount = 1;
     *out = o;
     return 0;
+}
+
+OSStatus picasso_test_CMVideoFormatDescriptionCreate(CFAllocatorRef alloc, uint32_t codecType,
+                                                     int32_t width, int32_t height,
+                                                     CFDictionaryRef extensions,
+                                                     CMVideoFormatDescriptionRef *out) {
+    (void)alloc; (void)codecType; (void)width; (void)height; (void)extensions;
+    struct MockCFObj *o = (struct MockCFObj *)calloc(1, sizeof(*o));
+    o->kind = kCfFmt;
+    o->refCount = 1;
+    *out = o;
+    return 0;
+}
+
+OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef alloc, uint32_t codecType,
+                                        int32_t width, int32_t height,
+                                        CFDictionaryRef extensions,
+                                        CMVideoFormatDescriptionRef *out) {
+    return picasso_test_CMVideoFormatDescriptionCreate(alloc, codecType, width, height, extensions, out);
 }
 
 CMTime CMTimeMake(int64_t value, int32_t timescale) {
@@ -409,6 +438,12 @@ int picasso_cam_client_set_flash(struct PicassoCamClient *c, uint32_t mode, uint
     return 0;
 }
 
+int picasso_cam_client_trace(struct PicassoCamClient *c, uint32_t stage, uint32_t arg0,
+                             uint32_t arg1, uint32_t arg2, const char *tag) {
+    (void)c; (void)stage; (void)arg0; (void)arg1; (void)arg2; (void)tag;
+    return 0;
+}
+
 int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, void **outDevice);
 
 int main(void) {
@@ -436,15 +471,48 @@ int main(void) {
     assert(stBase->version == 1u && stCls->version == 2u);
     assert(frontObj->vt == backObj->vt);
 
+    CFTypeRef devProps = NULL;
+    assert(devBase->copyProperty(dev, CFSTR("SupportedPropertiesDictionary"), kCFAllocatorDefault, &devProps) == 0);
+    assert(devProps && CFDictionaryGetValue((CFDictionaryRef)devProps, CFSTR("StreamArray")) != NULL);
+    assert(CFDictionaryGetValue((CFDictionaryRef)devProps, CFSTR("Clock")) != NULL);
+    CFRelease(devProps);
+
+    CFTypeRef devClk = NULL;
+    assert(devBase->copyProperty(dev, CFSTR("Clock"), kCFAllocatorDefault, &devClk) == 0);
+    assert(devClk != NULL);
+    CFRelease(devClk);
+
     CFTypeRef pt = NULL;
     assert(stBase->copyProperty(back, CFSTR("PortType"), kCFAllocatorDefault, &pt) == 0);
     assert(CFEqual(pt, CFSTR("PortTypeBack")));
     CFRelease(pt);
 
+    CFTypeRef uid = NULL;
+    assert(stBase->copyProperty(back, CFSTR("UniqueID"), kCFAllocatorDefault, &uid) == 0);
+    assert(CFEqual(uid, CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0")));
+    CFRelease(uid);
+
+    CFTypeRef stProps = NULL;
+    assert(stBase->copyProperty(back, CFSTR("SupportedPropertiesDictionary"), kCFAllocatorDefault, &stProps) == 0);
+    assert(stProps && CFDictionaryGetValue((CFDictionaryRef)stProps, CFSTR("SupportedFormatsArray")) != NULL);
+    assert(CFDictionaryGetValue((CFDictionaryRef)stProps, CFSTR("TorchLevel")) != NULL);
+    assert(CFDictionaryGetValue((CFDictionaryRef)stProps, CFSTR("FormatDescription")) != NULL);
+    CFRelease(stProps);
+
+    CFTypeRef stFmt = NULL;
+    assert(stBase->copyProperty(back, CFSTR("FormatDescription"), kCFAllocatorDefault, &stFmt) == 0);
+    assert(stFmt != NULL);
+    CFRelease(stFmt);
+
     CFTypeRef fmts = NULL;
     assert(stBase->copyProperty(back, CFSTR("SupportedFormatsArray"), kCFAllocatorDefault, &fmts) == 0);
-    assert(CFArrayGetCount((CFArrayRef)fmts) == 3);
+    assert(CFArrayGetCount((CFArrayRef)fmts) == 10);
     CFRelease(fmts);
+
+    CFTypeRef frontFmts = NULL;
+    assert(stBase->copyProperty(front, CFSTR("SupportedFormatsArray"), kCFAllocatorDefault, &frontFmts) == 0);
+    assert(CFArrayGetCount((CFArrayRef)frontFmts) == 4);
+    CFRelease(frontFmts);
 
     /* Torch ON (0.5 -> 150 mA) & OFF */
     float lvl = 0.5f;

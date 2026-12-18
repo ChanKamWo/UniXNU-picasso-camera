@@ -47,6 +47,7 @@ typedef struct {
 #define kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ((FourCharCode)0x34323066u)
 #define kCFNumberSInt32Type 3
 #define kCFNumberFloatType 12
+#define kCFStringEncodingUTF8 0x08000100u
 
 extern const CFBooleanRef kCFBooleanTrue;
 extern const CFBooleanRef kCFBooleanFalse;
@@ -64,6 +65,7 @@ void CFRelease(CFTypeRef obj);
 CFTypeID CFGetTypeID(CFTypeRef obj);
 CFTypeID CFNumberGetTypeID(void);
 int CFEqual(CFTypeRef a, CFTypeRef b);
+int CFStringGetCString(CFStringRef str, char *buffer, CFIndex bufferSize, uint32_t encoding);
 
 CFNumberRef CFNumberCreate(CFAllocatorRef alloc, int theType, const void *valuePtr);
 int CFNumberGetValue(CFNumberRef num, int theType, void *valuePtr);
@@ -86,6 +88,10 @@ size_t CVPixelBufferGetBytesPerRowOfPlane(CVPixelBufferRef pb, size_t planeIndex
 
 OSStatus CMVideoFormatDescriptionCreateForImageBuffer(CFAllocatorRef alloc, CVPixelBufferRef pb,
                                                       CMVideoFormatDescriptionRef *out);
+OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef alloc, uint32_t codecType,
+                                        int32_t width, int32_t height,
+                                        CFDictionaryRef extensions,
+                                        CMVideoFormatDescriptionRef *out);
 CMTime CMTimeMake(int64_t value, int32_t timescale);
 OSStatus CMSampleBufferCreateReadyWithImageBuffer(CFAllocatorRef alloc, CVPixelBufferRef pb,
                                                   CMVideoFormatDescriptionRef fmt,
@@ -102,6 +108,10 @@ void *picasso_test_CMNotificationCenterGetDefaultLocalCenter(void);
 void picasso_test_CMNotificationCenterPostNotification(void *center, CFStringRef name, const void *obj, CFDictionaryRef info);
 int32_t picasso_test_CMBufferQueueEnqueue(void *q, CMSampleBufferRef sbuf);
 CMClockRef picasso_test_CMClockGetHostTimeClock(void);
+OSStatus picasso_test_CMVideoFormatDescriptionCreate(CFAllocatorRef alloc, uint32_t codecType,
+                                                     int32_t width, int32_t height,
+                                                     CFDictionaryRef extensions,
+                                                     CMVideoFormatDescriptionRef *out);
 
 #ifdef __cplusplus
 }
