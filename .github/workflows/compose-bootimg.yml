@@ -400,6 +400,24 @@ jobs:
               if [ -n "$H10BIN" ]; then
                 ls -lh "$H10BIN" >> "$AUDIT" 2>&1
                 nm -gU "$H10BIN" 2>&1 >> "$AUDIT" 2>&1
+                echo "--- H10ISP nm CMBase/CMDerived/FigCapture ---" >> "$AUDIT" 2>&1
+                nm -m "$H10BIN" 2>&1 | grep -iE 'CMBase|CMDerived|FigCapture|GetClassID|Flashlight|Torch|DeviceCreate|Stream|Sync' | head -120 >> "$AUDIT" 2>&1 || true
+                echo "--- H10ISP _H10ISPCaptureDeviceCreate disass ---" >> "$AUDIT" 2>&1
+                otool -tv "$H10BIN" 2>&1 | awk '/^_H10ISPCaptureDeviceCreate:/{p=1;n=0} p{print; n++; if(n>140) exit}' >> "$AUDIT" 2>&1 || true
+                echo "--- H10ISP CMDerivedObjectCreate & GetClassID callers ---" >> "$AUDIT" 2>&1
+                python3 - "$H10BIN" >> "$AUDIT" 2>&1 <<'PYH10' || true
+          import re, subprocess, sys
+          dis = subprocess.check_output(['otool', '-tv', sys.argv[1]], text=True, errors='replace').splitlines()
+          pat = re.compile(r'CMDerivedObjectCreate|FigCaptureDeviceGetClassID|FigCaptureStreamGetClassID|FigCaptureSynchronizedStreamsGroupGetClassID')
+          for idx, line in enumerate(dis):
+              if pat.search(line):
+                  lo, hi = max(0, idx - 18), min(len(dis), idx + 9)
+                  print(f'=== match at line {idx}: {line.strip()} ===')
+                  for j in range(lo, hi):
+                      print(dis[j])
+          PYH10
+                echo "--- H10ISP strings ---" >> "$AUDIT" 2>&1
+                strings -a "$H10BIN" 2>&1 | grep -iE 'Torch|Flash|Stream|PortType|Back|Front|Supported|Sensor' | sort -u | head -160 >> "$AUDIT" 2>&1 || true
               fi
             fi
           fi

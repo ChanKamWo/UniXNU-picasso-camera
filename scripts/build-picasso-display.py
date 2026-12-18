@@ -291,6 +291,10 @@ def main():
     bt_objects, bt_sources = bluetooth.build(ROOT, platform, record, out)
     objects += bt_objects
     sources += bt_sources
+    camera = load(ROOT / 'scripts/build-picasso-camera.py')
+    cam_objects, cam_sources = camera.build(ROOT, platform, record, out)
+    objects += cam_objects
+    sources += cam_sources
     sources += [ROOT / 'drivers/NativeNovatekTouch/TouchPublish.h']
     sources += [ROOT / 'kits/picasso/PicassoAudioAbi.h', ROOT / 'kits/picasso/PicassoAudioQueue.h', ROOT / 'kits/picasso/PicassoAudioInput.h']
     sources += [ROOT / 'kits/picasso' / name for name in ('PicassoCapture.h', 'PicassoCaptureApr.h',

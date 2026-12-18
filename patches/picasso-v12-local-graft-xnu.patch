@@ -7,12 +7,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if DEVELOPMENT || DEBUG
 -static int native_picasso_graft_done[4];
 -static int native_picasso_graft_last[4] = { -2, -2, -2, -2 };
-+static int native_picasso_graft_done[5];
-+static int native_picasso_graft_last[5] = { -2, -2, -2, -2, -2 };
++static int native_picasso_graft_done[6];
++static int native_picasso_graft_last[6] = { -2, -2, -2, -2, -2, -2 };
  static void
  picasso_graft_one(proc_t p, user_addr_t scratch, const char *source, const char *point, int slot)
  {
-@@ -10040,12 +10040,117 @@
+@@ -10040,12 +10040,118 @@
  	}
  }
  static void
@@ -125,6 +125,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	picasso_graft_one(p, scratch, "/private/var/ngpu/bin", "/bin", 2);
  	picasso_graft_one(p, scratch, "/private/var/ngpu/ssh/lib", "/usr/lib", 3);
 +	picasso_graft_one(p, scratch, "/private/var/ngpu/daemons", "/Library/LaunchDaemons", 4);
++	picasso_graft_one(p, scratch, "/private/var/ngpu/mediacapture", "/System/Library/MediaCapture", 5);
 +	picasso_spawn_dropbear(p, scratch);
 +	picasso_spawn_audio_tone(p, scratch);
  }

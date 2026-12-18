@@ -13,6 +13,7 @@
 #include <kern/clock.h>
 #include "PicassoButtonsCore.h"
 #include "PicassoBacklightCore.h"
+#include "PicassoFlash.h"
 #include "PicassoSpmi.h"
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -169,6 +170,7 @@ extern "C" bool picasso_backlight_current(uint32_t *level) {
 // and panel scanout running for teardown; latch just the backlight off so a
 // queued brightness fade or display wake cannot relight it before power-off.
 extern "C" void picasso_backlight_shutdown(void) {
+    picasso_flash_shutdown();
     Backend *b=__atomic_load_n(&backend,__ATOMIC_ACQUIRE);
     if(!b)return;
     IOLockLock(b->lock);

@@ -5,6 +5,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include "PicassoButtonsCore.h"
+#include "PicassoFlash.h"
 #include "PicassoSpmi.h"
 #include "PicassoPowerCore.h"
 namespace {
@@ -67,7 +68,10 @@ struct Backend {
         }
         return 0;
     }
-    int quiesce(){return picasso_spmi_quiesce();}
+    int quiesce(){
+        picasso_flash_shutdown();
+        return picasso_spmi_quiesce();
+    }
     int halt_arbiter(){
         if(!stopArbiter)return 0;
         Reply r=secure(0xc2000901,0);
