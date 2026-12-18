@@ -11,6 +11,9 @@
 #include "PicassoCameraClocksCore.h"
 #include "PicassoCameraCciCore.h"
 #include "PicassoCameraTransport.h"
+#include "PicassoCameraPower.h"
+#include "PicassoCameraCsiphy.h"
+#include "PicassoCameraVfe.h"
 
 static_assert(sizeof(PicassoCameraSensorInfo) == 64u, "SensorInfo ABI size");
 static_assert(sizeof(PicassoCameraInfoResp) == 224u, "InfoResp ABI size");
@@ -361,6 +364,192 @@ void test_transport_abi() {
     assert(offsetof(PicassoCameraInfoResp, sensors) == 32u);
 }
 
+struct MockCamHardware {
+    std::unordered_map<uint64_t, uint32_t> tlmm;
+    std::unordered_map<uint64_t, uint32_t> csiphy[3];
+    std::unordered_map<uint64_t, uint32_t> csid[3];
+    std::unordered_map<uint64_t, uint32_t> vfe[3];
+    std::vector<std::pair<uint32_t, uint32_t>> phyWrites;
+    std::vector<uint32_t> queuedIovas;
+    uint32_t delaysUs = 0;
+
+    uint32_t tlmm_read(TlmmTile tile, uint32_t off) const {
+        auto it = tlmm.find((uint64_t(tile) << 32) | off);
+        return it == tlmm.end() ? 0u : it->second;
+    }
+    void tlmm_write(TlmmTile tile, uint32_t off, uint32_t val) {
+        tlmm[(uint64_t(tile) << 32) | off] = val;
+    }
+    void delay_us(unsigned us) { delaysUs += us; }
+
+    uint32_t csiphy_read(uint32_t idx, uint32_t off) const {
+        auto it = csiphy[idx].find(off);
+        return it == csiphy[idx].end() ? 0u : it->second;
+    }
+    void csiphy_write(uint32_t idx, uint32_t off, uint32_t val) {
+        csiphy[idx][off] = val;
+        phyWrites.push_back({off, val});
+    }
+
+    uint32_t csid_read(uint32_t idx, uint32_t off) const {
+        if (off == kCsidTopIrqStatus) return 1u;
+        auto it = csid[idx].find(off);
+        return it == csid[idx].end() ? 0u : it->second;
+    }
+    void csid_write(uint32_t idx, uint32_t off, uint32_t val) {
+        csid[idx][off] = val;
+    }
+
+    uint32_t vfe_read(uint32_t idx, uint32_t off) const {
+        if (off == kVfeIrqStatus0) return kVfeIrq0Reset;
+        if (off == vfe_bus_irq_status(1u)) return kBusIrq1Wm0Done;
+        auto it = vfe[idx].find(off);
+        return it == vfe[idx].end() ? 0u : it->second;
+    }
+    void vfe_write(uint32_t idx, uint32_t off, uint32_t val) {
+        vfe[idx][off] = val;
+        if (off == kWm0ImageAddr) queuedIovas.push_back(val);
+    }
+};
+
+void put_le16(std::vector<uint8_t> &buf, size_t off, uint16_t v) {
+    buf[off] = uint8_t(v & 0xffu);
+    buf[off + 1] = uint8_t(v >> 8);
+}
+
+void put_le32(std::vector<uint8_t> &buf, size_t off, uint32_t v) {
+    put_le16(buf, off, uint16_t(v & 0xffffu));
+    put_le16(buf, off + 2, uint16_t(v >> 16));
+}
+
+void test_power() {
+    std::vector<uint8_t> db(512u, 0u);
+    put_le32(db, 4u, kCmdDbMagic);
+    // Resource 0: ARC (slv_id=3)
+    put_le16(db, 8u + 0u, 3u);
+    put_le16(db, 8u + 2u, 0u);
+    put_le16(db, 8u + 4u, 24u);
+    put_le16(db, 8u + 6u, 1u);
+    const char arcName[8] = "ldoa5";
+    memcpy(db.data() + 144u, arcName, 5u);
+    put_le32(db, 144u + 16u, 0x99990u);
+
+    // Resource 1: VRM (slv_id=4) with the 5 picasso camera parent rails
+    put_le16(db, 8u + 16u + 0u, kCmdDbSlvVrm);
+    put_le16(db, 8u + 16u + 2u, 24u);
+    put_le16(db, 8u + 16u + 4u, 24u);
+    put_le16(db, 8u + 16u + 6u, 5u);
+    const struct { const char *n; uint32_t addr; } rails[5] = {
+        {"ldoa5", 0x11000u}, {"ldoa16", 0x12000u}, {"smpa5", 0x13000u},
+        {"bobc1", 0x14000u}, {"smpc8", 0x15000u},
+    };
+    for (size_t i = 0; i < 5u; ++i) {
+        size_t off = 144u + 24u + i * 24u;
+        memcpy(db.data() + off, rails[i].n, strlen(rails[i].n));
+        put_le32(db, off + 16u, rails[i].addr);
+    }
+
+    uint32_t addr = 0u;
+    assert(picasso_vrm_lookup(db.data(), uint32_t(db.size()), "ldoa5", &addr) == 0);
+    assert(addr == 0x11000u);
+    assert(picasso_vrm_lookup(db.data(), uint32_t(db.size()), "missing", &addr) == -2);
+
+    std::vector<std::pair<uint32_t, uint32_t>> vrmWrites;
+    auto writeFn = [&](uint32_t reg, uint32_t val) {
+        vrmWrites.push_back({reg, val});
+        return 0;
+    };
+    assert(vrm_enable_all(db.data(), uint32_t(db.size()), writeFn) == 0);
+    assert(vrmWrites.size() == 15u);
+    assert(vrmWrites[0] == std::make_pair(0x11000u, 880u));
+    assert(vrmWrites[1] == std::make_pair(0x11008u, kVrmModeHpm));
+    assert(vrmWrites[2] == std::make_pair(0x11004u, 1u));
+    assert(vrmWrites[9] == std::make_pair(0x14000u, 3296u));
+    assert(vrmWrites[10] == std::make_pair(0x14008u, kVrmModeAuto));
+
+    MockCamHardware hw;
+    assert(sensor_power_on(hw, kCameraRearUltraWide) == 0);
+    assert(hw.tlmm_read(kTileEast, uint32_t(kGpioSharedVioEn) * kTlmmPinStride + kTlmmRegInOut) == kTlmmOutValBit);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioUwVanaEn) * kTlmmPinStride + kTlmmRegCfg) & kTlmmEgpioEnableBit);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioUwVdigEn) * kTlmmPinStride + kTlmmRegCfg) & kTlmmEgpioEnableBit);
+    assert(hw.tlmm_read(kTileEast, uint32_t(kGpioUwReset) * kTlmmPinStride + kTlmmRegInOut) == kTlmmOutValBit);
+    assert(sensor_power_off(hw, kCameraRearUltraWide) == 0);
+    assert(hw.tlmm_read(kTileEast, uint32_t(kGpioUwReset) * kTlmmPinStride + kTlmmRegInOut) == 0u);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioUwVanaEn) * kTlmmPinStride + kTlmmRegInOut) == 0u);
+
+    assert(sensor_power_on(hw, kCameraFront) == 0);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioFrontLdoEn) * kTlmmPinStride + kTlmmRegCfg) & kTlmmEgpioEnableBit);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioUwVanaEn) * kTlmmPinStride + kTlmmRegInOut) == kTlmmOutValBit);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioMacroVanaEn) * kTlmmPinStride + kTlmmRegInOut) == kTlmmOutValBit);
+    assert(sensor_power_off(hw, kCameraFront) == 0);
+
+    assert(sensor_power_on(hw, kCameraRearMain) == 0);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioWideVanaEn) * kTlmmPinStride + kTlmmRegCfg) & kTlmmEgpioEnableBit);
+    assert(hw.tlmm_read(kTileEast, uint32_t(kGpioWideVdigEn) * kTlmmPinStride + kTlmmRegInOut) == kTlmmOutValBit);
+    assert(hw.tlmm_read(kTileWest, uint32_t(kGpioUwVanaEn) * kTlmmPinStride + kTlmmRegInOut) == kTlmmOutValBit);
+    assert(sensor_power_off(hw, kCameraRearMain) == 0);
+}
+
+void test_csiphy() {
+    assert(csiphy_common_ctrl5(false, 2u) == 0x85u);
+    assert(csiphy_common_ctrl5(false, 4u) == 0xd5u);
+    assert(csiphy_common_ctrl5(true, 3u) == 0x2au);
+    assert(csiphy_settle_cnt_calc(360000000ULL, 300000000u) == 22u);
+    assert(csiphy_settle_cnt_calc(896000000ULL, 300000000u) == 20u);
+
+    MockCamHardware hw;
+    assert(csiphy_configure(hw, 0u, false, 2u, 360000000ULL) == 0);
+    assert(hw.csiphy_read(0u, kCsiphyCommonCtrl5) == 0x85u);
+    assert(hw.csiphy_read(0u, kCsiphyCommonCtrl7) == 0x02u);
+    assert(hw.csiphy_read(0u, 0x0008u) == 22u);
+    csiphy_stop(hw, 0u);
+    assert(hw.csiphy_read(0u, kCsiphyCommonCtrl5) == 0u);
+
+    assert(csiphy_configure(hw, 1u, true, 3u, 1459200000ULL) == 0);
+    assert(hw.csiphy_read(1u, kCsiphyCommonCtrl5) == 0x2au);
+    assert(hw.csiphy_read(1u, kCsiphyCommonCtrl7) == 0x5au);
+    assert(hw.csiphy_read(1u, 0x010cu) == csiphy_settle_cnt_calc(1459200000ULL, kCsiphyTimerDefaultHz));
+    assert(hw.csiphy_read(1u, 0x0108u) == 0u);
+    assert(csiphy_configure(hw, 3u, true, 3u, 1459200000ULL) == -22);
+}
+
+void test_csid_vfe() {
+    MockCamHardware hw;
+    assert(csid_reset(hw, 0u));
+    assert(csid_configure_rdi0(hw, 0u, 0u, false, 2u) == 0);
+    assert((hw.csid_read(0u, kCsidRxCfg0) & kCsidRxCfg0PhyTypeCphy) == 0u);
+    assert((hw.csid_read(0u, kCsidRxCfg0) & 0xfff3u) == (1u | (0x0010u << 4)));
+    csid_start_rdi0(hw, 0u);
+    assert(hw.csid_read(0u, csid_rdi_ctrl(0u)) == kCsidResumeAtFrameBoundary);
+    csid_stop_rdi0(hw, 0u);
+    assert(hw.csid_read(0u, kCsidRxCfg0) == 0u);
+
+    assert(csid_configure_rdi0(hw, 2u, 1u, true, 3u) == 0);
+    assert((hw.csid_read(2u, kCsidRxCfg0) & kCsidRxCfg0PhyTypeCphy) != 0u);
+    assert(((hw.csid_read(2u, kCsidRxCfg0) >> 20) & 0x3u) == 1u);
+
+    assert(vfe_reset(hw, 0u));
+    assert(vfe_configure_rdi0_wm(hw, 0u, 0xc0000000u, 0xc1000000u, 4112u * 2464u) == 0);
+    assert(hw.queuedIovas.size() == 2u);
+    assert(hw.queuedIovas[0] == 0xc0000000u && hw.queuedIovas[1] == 0xc1000000u);
+    assert(hw.vfe_read(0u, kWm0Cfg) == kWmEnFrameBased);
+
+    VfeRingState<4> ring;
+    ring.reset(4u);
+    std::vector<uint32_t> doneOrder;
+    for (int i = 0; i < 6; ++i) {
+        doneOrder.push_back(ring.on_wm_done());
+        vfe_queue_rdi0_slot(hw, 0u, 0xc0000000u + ring.queued[1] * 0x1000000u, 4112u * 2464u);
+    }
+    const uint32_t expected[6] = {0u, 1u, 2u, 3u, 0u, 1u};
+    for (size_t i = 0; i < 6u; ++i) assert(doneOrder[i] == expected[i]);
+    uint32_t st0 = 0u, bus1 = 0u;
+    vfe_ack_irq(hw, 0u, &st0, &bus1);
+    assert(st0 == kVfeIrq0Reset && bus1 == kBusIrq1Wm0Done);
+    vfe_stop(hw, 0u);
+    assert(hw.vfe_read(0u, kWm0Cfg) == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -369,6 +558,9 @@ int main() {
     test_clocks();
     test_cci();
     test_transport_abi();
-    printf("PASS: PicassoCameraCore host tests (SMMU, TLMM, CAMCC, CCI, Transport ABI all passed)\n");
+    test_power();
+    test_csiphy();
+    test_csid_vfe();
+    printf("PASS: PicassoCameraCore host tests (SMMU, TLMM, CAMCC, CCI, Transport, Power, CSIPHY, VFE all passed)\n");
     return 0;
 }
