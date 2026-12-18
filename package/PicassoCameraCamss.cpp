@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Qualcomm SM7250 (picasso) CAMSS RAW10 capture engine (OV8856, S5K3T2, IMX686).
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <string.h>
+
+#include "PicassoCameraRegs.h"
+#include "PicassoCameraTransport.h"
+#include "PicassoCameraBackend.h"
+#include "PicassoCameraSmmu.h"
+#include "PicassoCameraTlmmCore.h"
+#include "PicassoCameraClocksCore.h"
+#include "PicassoCameraCciCore.h"
+#include "PicassoCameraPower.h"
+#include "PicassoCameraCsiphy.h"
+#include "PicassoCameraVfe.h"
+#include "PicassoCameraSensors.h"
+#include "PicassoRpmh.h"
+
+extern "C" {
+void picasso_camss_start(void);
+kern_return_t thread_terminate(thread_t);
+}
+
+namespace {
+
+using namespace picasso_camera;
+
+constexpr uint32_t kSmmuL3Pages = 48u;  // 48 * 2 MiB = 96 MiB IOVA coverage in [0xc0000000, 0xd0000000)
+
+struct DevMap {
+    IOMemoryMap *map;
+    volatile uint8_t *va;
+    uint64_t bytes;
+};
+
+struct DmaBuf {
+    IOBufferMemoryDescriptor *desc;
+    uint8_t *va;
+    uint32_t bytes;
+    uint32_t pages;
+    uint32_t iova;
+};
+
+bool mapDevice(uint64_t base, uint64_t bytes, DevMap *out) {
+    *out = {};
+    IODeviceMemory *m = IODeviceMemory::withRange(base, bytes);
+    if (!m) return false;
+    IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+    m->release();
+    if (!mm || !mm->getVirtualAddress()) {
+        if (mm) mm->release();
+        return false;
+    }
+    out->map = mm;
+    out->va = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    out->bytes = bytes;
+    return true;
+}
+
+inline uint32_t rd32(const DevMap &m, uint32_t off) {
+    return *reinterpret_cast<const volatile uint32_t *>(m.va + off);
+}
+
+inline void wr32(const DevMap &m, uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t *>(m.va + off) = val;
+}
+
+inline void wr64(const DevMap &m, uint32_t off, uint64_t val) {
+    *reinterpret_cast<volatile uint64_t *>(m.va + off) = val;
+}
+
+inline void dsbSy() {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+void cacheCleanInv(const void *ptr, size_t bytes) {
+    if (!ptr || !bytes) return;
+    dsbSy();
+#if defined(__aarch64__)
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(63u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    for (uintptr_t a = start; a < end; a += 64u) {
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    }
+    dsbSy();
+#endif
+}
+
+bool dmaAlloc(uint32_t bytes, bool contiguous, DmaBuf *out) {
+    *out = {};
+    const uint32_t aligned = (bytes + 4095u) & ~4095u;
+    if (!aligned) return false;
+    IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone);
+    if (contiguous) opts |= static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    IOBufferMemoryDescriptor *desc =
+        IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, aligned, 0x0000000ffffff000ULL);
+    if (!desc) return false;
+    if (desc->prepare() != kIOReturnSuccess) {
+        desc->release();
+        return false;
+    }
+    uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    if (!va) {
+        desc->complete();
+        desc->release();
+        return false;
+    }
+    bzero(va, aligned);
+    cacheCleanInv(va, aligned);
+    out->desc = desc;
+    out->va = va;
+    out->bytes = aligned;
+    out->pages = aligned / 4096u;
+    return true;
+}
+
+void dmaFreeRaw(DmaBuf *b) {
+    if (b->desc) {
+        b->desc->complete();
+        b->desc->release();
+    }
+    *b = {};
+}
+
+struct CamssState {
+    IOLock *lock = nullptr;
+    uint32_t started = 0;
+    bool hwMapped = false;
+    bool smmuReady = false;
+    bool streaming = false;
+    bool workerRunning = false;
+    bool workerExited = true;
+    int frameWaitEvent = 0;
+    int stopWaitEvent = 0;
+
+    DevMap gcc {};
+    DevMap camcc {};
+    DevMap tlmmEast {};
+    DevMap tlmmWest {};
+    DevMap cpas {};
+    DevMap cci[2] {};
+    DevMap csiphy[3] {};
+    DevMap csid[3] {};
+    DevMap vfe[3] {};
+    DevMap smmu {};
+    DevMap cmdDb {};
+
+    CamSmmuPlan smmuPlan {};
+    DmaBuf l1Tbl {};
+    DmaBuf l2Tbl {};
+    DmaBuf l3Tbl {};
+    DmaBuf ringBuf {};
+
+    uint32_t activeCamId = 0;
+    uint32_t activeSensorId = 0;
+    uint32_t slotBytes = 0;
+    uint32_t slotCount = 0;
+    uint32_t frameBytes = 0;
+    uint32_t exposureLines = 1800u;
+    uint32_t gainQ8 = 256u;
+
+    VfeRingState<kPicassoCameraMaxRingSlots> vfeRing {};
+    bool slotUserHeld[kPicassoCameraMaxRingSlots] {};
+    bool hasPendingFrame = false;
+    uint32_t latestSlot = 0;
+    uint32_t latestSeq = 0;
+    uint64_t latestTsNs = 0;
+
+    uint32_t framesCaptured = 0;
+    uint32_t framesDropped = 0;
+    uint32_t irqCount = 0;
+    uint32_t errorCount = 0;
+    int32_t lastError = 0;
+};
+
+CamssState gC;
+
+struct HwIo {
+    uint32_t activeCciBus = 0;
+
+    uint32_t gcc_read(uint32_t off) const { return rd32(gC.gcc, off); }
+    void gcc_write(uint32_t off, uint32_t v) { wr32(gC.gcc, off, v); dsbSy(); }
+
+    uint32_t camcc_read(uint32_t off) const { return rd32(gC.camcc, off); }
+    void camcc_write(uint32_t off, uint32_t v) { wr32(gC.camcc, off, v); dsbSy(); }
+
+    uint32_t tlmm_read(TlmmTile tile, uint32_t off) const {
+        return rd32(tile == kTileWest ? gC.tlmmWest : gC.tlmmEast, off);
+    }
+    void tlmm_write(TlmmTile tile, uint32_t off, uint32_t v) {
+        wr32(tile == kTileWest ? gC.tlmmWest : gC.tlmmEast, off, v);
+        dsbSy();
+    }
+
+    uint32_t cci_read(uint32_t off) const { return rd32(gC.cci[activeCciBus], off); }
+    void cci_write(uint32_t off, uint32_t v) { wr32(gC.cci[activeCciBus], off, v); dsbSy(); }
+
+    uint32_t csiphy_read(uint32_t idx, uint32_t off) const { return rd32(gC.csiphy[idx], off); }
+    void csiphy_write(uint32_t idx, uint32_t off, uint32_t v) { wr32(gC.csiphy[idx], off, v); dsbSy(); }
+
+    uint32_t csid_read(uint32_t idx, uint32_t off) const { return rd32(gC.csid[idx], off); }
+    void csid_write(uint32_t idx, uint32_t off, uint32_t v) { wr32(gC.csid[idx], off, v); dsbSy(); }
+
+    uint32_t vfe_read(uint32_t idx, uint32_t off) const { return rd32(gC.vfe[idx], off); }
+    void vfe_write(uint32_t idx, uint32_t off, uint32_t v) { wr32(gC.vfe[idx], off, v); dsbSy(); }
+
+    void delay_us(unsigned us) const { IODelay(us); }
+};
+
+uint32_t transportToCameraId(uint32_t sensorId) {
+    if (sensorId == kPicassoSensorRearUltraWide) return kCameraRearUltraWide;
+    if (sensorId == kPicassoSensorFront) return kCameraFront;
+    return kCameraRearMain;
+}
+
+uint32_t transportBayerForCam(uint32_t camId) {
+    if (camId == kCameraRearUltraWide) return kPicassoBayerBggr;
+    if (camId == kCameraFront) return kPicassoBayerGrbg;
+    return kPicassoBayerRggb;
+}
+
+bool ensureMmioLocked() {
+    if (gC.hwMapped) return true;
+    bool ok = mapDevice(kGccBase, kGccBytes, &gC.gcc) &&
+              mapDevice(kCamCcBase, kCamCcBytes, &gC.camcc) &&
+              mapDevice(kTlmmWestBase, kTlmmTileBytes, &gC.tlmmWest) &&
+              mapDevice(kTlmmEastBase, kTlmmTileBytes, &gC.tlmmEast) &&
+              mapDevice(kCpasBase, kCpasBytes, &gC.cpas) &&
+              mapDevice(kCci0Base, kCciBytes, &gC.cci[0]) &&
+              mapDevice(kCci1Base, kCciBytes, &gC.cci[1]) &&
+              mapDevice(kCsiphy0Base, kCsiphyBytes, &gC.csiphy[0]) &&
+              mapDevice(kCsiphy1Base, kCsiphyBytes, &gC.csiphy[1]) &&
+              mapDevice(kCsiphy2Base, kCsiphyBytes, &gC.csiphy[2]) &&
+              mapDevice(kCsid0Base, kCsidBytes, &gC.csid[0]) &&
+              mapDevice(kCsid1Base, kCsidBytes, &gC.csid[1]) &&
+              mapDevice(kCsidLite0Base, kCsidBytes, &gC.csid[2]) &&
+              mapDevice(kVfe0Base, kVfe0Bytes, &gC.vfe[0]) &&
+              mapDevice(kVfe1Base, kVfe1Bytes, &gC.vfe[1]) &&
+              mapDevice(kVfeLite0Base, kVfeLite0Bytes, &gC.vfe[2]) &&
+              mapDevice(kCamSmmuBase, kCamSmmuBytes, &gC.smmu) &&
+              mapDevice(kCmdDbPhysBase, kCmdDbSpan, &gC.cmdDb);
+    if (ok) gC.hwMapped = true;
+    return ok;
+}
+
+bool ensureSmmuLocked() {
+    if (gC.smmuReady) return true;
+    if (!ensureMmioLocked()) return false;
+
+    if (!dmaAlloc(4096u, true, &gC.l1Tbl) ||
+        !dmaAlloc(4096u, true, &gC.l2Tbl) ||
+        !dmaAlloc(kSmmuL3Pages * 4096u, false, &gC.l3Tbl)) {
+        return false;
+    }
+
+    IOByteCount segLen = 0;
+    const addr64_t l1Pa = gC.l1Tbl.desc->getPhysicalSegment(0u, &segLen, kIOMemoryMapperNone);
+    const addr64_t l2Pa = gC.l2Tbl.desc->getPhysicalSegment(0u, &segLen, kIOMemoryMapperNone);
+    uint64_t l3Pas[kSmmuL3Pages] = {};
+    for (uint32_t i = 0; i < kSmmuL3Pages; ++i) {
+        l3Pas[i] = gC.l3Tbl.desc->getPhysicalSegment(IOByteCount(i) * 4096u, &segLen, kIOMemoryMapperNone);
+        if (!l3Pas[i] || (l3Pas[i] & 4095ull) || segLen < 4096u) return false;
+    }
+
+    int e = picasso_cam_smmu_init_tables(
+        reinterpret_cast<uint64_t *>(gC.l1Tbl.va), l1Pa,
+        reinterpret_cast<uint64_t *>(gC.l2Tbl.va), l2Pa,
+        reinterpret_cast<uint64_t *>(gC.l3Tbl.va), l3Pas, kSmmuL3Pages);
+    if (e) return false;
+
+    cacheCleanInv(gC.l1Tbl.va, gC.l1Tbl.bytes);
+    cacheCleanInv(gC.l2Tbl.va, gC.l2Tbl.bytes);
+    cacheCleanInv(gC.l3Tbl.va, gC.l3Tbl.bytes);
+
+    auto smmuRd = [](unsigned off) -> uint32_t { return rd32(gC.smmu, off); };
+    auto smmuWr = [](unsigned off, uint32_t v) { wr32(gC.smmu, off, v); dsbSy(); };
+    auto smmuWr64 = [](unsigned off, uint64_t v) { wr64(gC.smmu, off, v); dsbSy(); };
+
+    gC.smmuPlan = picasso_cam_smmu_plan(smmuRd);
+    if (!gC.smmuPlan.error) {
+        gC.smmuPlan.error = picasso_cam_smmu_program(gC.smmuPlan, l1Pa, smmuRd, smmuWr, smmuWr64);
+    }
+    IOLog("PICASSO_CAMSS smmu phase=%s bank=%u slot=%u asid=%x err=%d\n",
+          gC.smmuPlan.phase ? gC.smmuPlan.phase : "?",
+          gC.smmuPlan.bank, gC.smmuPlan.slot, gC.smmuPlan.asid, gC.smmuPlan.error);
+    if (gC.smmuPlan.error) return false;
+    gC.smmuReady = true;
+    return true;
+}
+
+bool mapRingInSmmuLocked(uint32_t slotBytes, uint32_t slotCount) {
+    const uint32_t totalBytes = slotBytes * slotCount;
+    const uint32_t maxBytes = kSmmuL3Pages * 512u * 4096u;
+    if (!totalBytes || totalBytes > maxBytes) return false;
+    if (!dmaAlloc(totalBytes, false, &gC.ringBuf)) return false;
+
+    auto *l3 = reinterpret_cast<uint64_t *>(gC.l3Tbl.va);
+    const uint32_t totalPages = gC.ringBuf.pages;
+    IOByteCount offset = 0;
+    uint32_t mapped = 0;
+    while (offset < gC.ringBuf.bytes && mapped < totalPages) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = gC.ringBuf.desc->getPhysicalSegment(offset, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095ull) || pa >= (1ull << 36) || segLen < 4096u) {
+            for (uint32_t k = 0; k < mapped; ++k) l3[k] = 0ULL;
+            cacheCleanInv(l3, size_t(totalPages) * sizeof(uint64_t));
+            dmaFreeRaw(&gC.ringBuf);
+            return false;
+        }
+        uint32_t segPages = uint32_t(segLen / 4096u);
+        for (uint32_t k = 0; k < segPages && mapped < totalPages; ++k, ++mapped) {
+            l3[mapped] = picasso_cam_smmu_leaf_pte(pa + uint64_t(k) * 4096ULL);
+        }
+        offset += IOByteCount(segPages) * 4096u;
+    }
+    cacheCleanInv(l3, size_t(totalPages) * sizeof(uint64_t));
+    gC.ringBuf.iova = kCamIovaBase;
+    (void)picasso_cam_smmu_tlbi(
+        gC.smmuPlan,
+        [](unsigned o) -> uint32_t { return rd32(gC.smmu, o); },
+        [](unsigned o, uint32_t v) { wr32(gC.smmu, o, v); dsbSy(); });
+    return true;
+}
+
+void unmapRingInSmmuLocked() {
+    if (gC.ringBuf.iova && gC.ringBuf.pages && gC.l3Tbl.va) {
+        auto *l3 = reinterpret_cast<uint64_t *>(gC.l3Tbl.va);
+        for (uint32_t i = 0; i < gC.ringBuf.pages; ++i) l3[i] = 0ULL;
+        cacheCleanInv(l3, size_t(gC.ringBuf.pages) * sizeof(uint64_t));
+        if (gC.smmuReady) {
+            (void)picasso_cam_smmu_tlbi(
+                gC.smmuPlan,
+                [](unsigned o) -> uint32_t { return rd32(gC.smmu, o); },
+                [](unsigned o, uint32_t v) { wr32(gC.smmu, o, v); dsbSy(); });
+        }
+    }
+    dmaFreeRaw(&gC.ringBuf);
+}
+
+int enableParentVrmRailsLocked() {
+    const uint32_t fullLen = uint32_t(gC.cmdDb.bytes);
+    uint8_t *buf = static_cast<uint8_t *>(IOMalloc(fullLen));
+    if (!buf) return ENOMEM;
+    for (uint32_t i = 0; i < fullLen; i += 4u) {
+        const uint32_t w = rd32(gC.cmdDb, i);
+        buf[i + 0u] = uint8_t(w & 0xffu);
+        buf[i + 1u] = uint8_t((w >> 8) & 0xffu);
+        buf[i + 2u] = uint8_t((w >> 16) & 0xffu);
+        buf[i + 3u] = uint8_t((w >> 24) & 0xffu);
+    }
+    auto vrmWrite = [](uint32_t addr, uint32_t val) -> int {
+        return picasso_rpmh_active_write(addr, val);
+    };
+    int rc = vrm_enable_all(buf, fullLen, vrmWrite);
+    IOFree(buf, fullLen);
+    return rc ? EIO : 0;
+}
+
+void configureSensorTlmmMux(HwIo &io, const SensorHardwareSpec &spec) {
+    static constexpr uint8_t kMclkPins[3] = {kGpioMclk0, kGpioMclk1, kGpioMclk2};
+    static constexpr uint32_t kMclkDriveMa[3] = {4u, 4u, 6u};
+    (void)tlmm_config_mux(io, kMclkPins[spec.mclk_idx], 1u, kMclkDriveMa[spec.mclk_idx], kTlmmPullNone);
+    if (spec.cci_bus == 0u && spec.cci_master == 0u) {
+        (void)tlmm_config_mux(io, kGpioCci0Sda0, 1u, 2u, kTlmmPullUp);
+        (void)tlmm_config_mux(io, kGpioCci0Scl0, 1u, 2u, kTlmmPullUp);
+    } else if (spec.cci_bus == 0u && spec.cci_master == 1u) {
+        (void)tlmm_config_mux(io, kGpioCci0Sda1, 1u, 2u, kTlmmPullUp);
+        (void)tlmm_config_mux(io, kGpioCci0Scl1, 1u, 2u, kTlmmPullUp);
+    } else {
+        (void)tlmm_config_mux(io, kGpioCci1Sda0, 1u, 2u, kTlmmPullUp);
+        (void)tlmm_config_mux(io, kGpioCci1Scl0, 1u, 2u, kTlmmPullUp);
+    }
+}
+
+void framePollWorker(void *, wait_result_t) {
+    IOLockLock(gC.lock);
+    const SensorHardwareSpec &spec = kSensorSpecs[gC.activeCamId];
+    HwIo io {};
+    io.activeCciBus = spec.cci_bus;
+    while (gC.workerRunning && gC.streaming) {
+        uint32_t csi2Irq = 0u, rdiIrq = 0u, vfeSt0 = 0u, bus1 = 0u;
+        csid_ack_irq(io, spec.csid_idx, &csi2Irq, &rdiIrq);
+        vfe_ack_irq(io, spec.vfe_idx, &vfeSt0, &bus1);
+
+        if ((csi2Irq & kCsidCsi2Errors) || (rdiIrq & kCsidRdiOverflow)) {
+            ++gC.errorCount;
+            gC.lastError = EIO;
+        }
+        if (bus1 & kBusIrq1Wm0Done) {
+            ++gC.irqCount;
+            const uint32_t doneSlot = gC.vfeRing.on_wm_done();
+            const uint32_t nextIova = gC.ringBuf.iova + gC.vfeRing.queued[1] * gC.slotBytes;
+            vfe_queue_rdi0_slot(io, spec.vfe_idx, nextIova, gC.frameBytes);
+            cacheCleanInv(gC.ringBuf.va + doneSlot * gC.slotBytes, gC.frameBytes);
+
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            if (gC.hasPendingFrame) {
+                ++gC.framesDropped;
+            }
+            gC.latestSlot = doneSlot;
+            gC.latestSeq = ++gC.framesCaptured;
+            gC.latestTsNs = ns;
+            gC.hasPendingFrame = true;
+            thread_wakeup(&gC.frameWaitEvent);
+        }
+
+        IOLockUnlock(gC.lock);
+        IOSleep(1);
+        IOLockLock(gC.lock);
+    }
+    gC.workerExited = true;
+    thread_wakeup(&gC.stopWaitEvent);
+    IOLockUnlock(gC.lock);
+    thread_terminate(current_thread());
+}
+
+void shutdownActivePipelineLocked() {
+    gC.workerRunning = false;
+    thread_wakeup(&gC.frameWaitEvent);
+    while (!gC.workerExited) {
+        (void)IOLockSleep(gC.lock, &gC.stopWaitEvent, THREAD_UNINT);
+    }
+
+    if (gC.streaming) {
+        const SensorHardwareSpec &spec = kSensorSpecs[gC.activeCamId];
+        HwIo io {};
+        io.activeCciBus = spec.cci_bus;
+        (void)sensor_stop_stream(io, spec.cci_master, gC.activeCamId);
+        vfe_stop(io, spec.vfe_idx);
+        csid_stop_rdi0(io, spec.csid_idx);
+        csiphy_stop(io, spec.csiphy_idx);
+        (void)sensor_power_off(io, gC.activeCamId);
+        gC.streaming = false;
+    }
+    unmapRingInSmmuLocked();
+    gC.hasPendingFrame = false;
+}
+
+int camssIsReady() {
+    return 1;
+}
+
+int camssStopStream() {
+    if (!gC.lock) return ENODEV;
+    IOLockLock(gC.lock);
+    shutdownActivePipelineLocked();
+    IOLockUnlock(gC.lock);
+    IOLog("PICASSO_CAMSS stop cam=%u cap=%u drop=%u err=%u\n",
+          gC.activeCamId, gC.framesCaptured, gC.framesDropped, gC.errorCount);
+    return 0;
+}
+
+int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *resp, IOMemoryDescriptor **ringDescOut) {
+    if (!gC.lock || !req || !resp || !ringDescOut) return EINVAL;
+    *ringDescOut = nullptr;
+    if (req->sensorId >= kPicassoSensorCount) return EINVAL;
+
+    IOLockLock(gC.lock);
+    shutdownActivePipelineLocked();
+
+    const uint32_t camId = transportToCameraId(req->sensorId);
+    const SensorHardwareSpec &spec = kSensorSpecs[camId];
+    const uint32_t slots = (req->ringSlots >= 3u && req->ringSlots <= kPicassoCameraMaxRingSlots)
+        ? req->ringSlots : kPicassoCameraMaxRingSlots;
+    const uint32_t frameBytes = spec.rdi_stride * spec.active_height;
+    const uint32_t slotBytes = (frameBytes + 4095u) & ~4095u;
+
+    int err = 0;
+    if (!ensureSmmuLocked()) err = EIO;
+    if (!err) err = enableParentVrmRailsLocked();
+
+    HwIo io {};
+    io.activeCciBus = spec.cci_bus;
+    if (!err && !camcc_power_up_core(io)) err = EIO;
+    if (!err && (!camcc_enable_cci(io, spec.cci_bus) ||
+                 !camcc_enable_mclk(io, spec.mclk_idx) ||
+                 !camcc_enable_csiphy(io, spec.csiphy_idx) ||
+                 !camcc_enable_vfe_pipe(io, spec.vfe_idx))) {
+        err = EIO;
+    }
+
+    if (!err) {
+        configureSensorTlmmMux(io, spec);
+        if (sensor_power_on(io, camId)) err = EIO;
+    }
+    if (!err && (!cci_reset(io) || cci_init_master(io, spec.cci_master, true))) {
+        err = EIO;
+    }
+    uint32_t chipId = 0;
+    if (!err && sensor_identify(io, spec.cci_master, camId, &chipId)) {
+        err = ENODEV;
+    }
+    if (!err && !mapRingInSmmuLocked(slotBytes, slots)) {
+        err = ENOMEM;
+    }
+    if (!err) {
+        const uint64_t linkHz = sensor_link_freq_hz(camId);
+        if (csiphy_configure(io, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios, linkHz) ||
+            !csid_reset(io, spec.csid_idx) ||
+            csid_configure_rdi0(io, spec.csid_idx, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios) ||
+            !vfe_reset(io, spec.vfe_idx)) {
+            err = EIO;
+        }
+    }
+    if (!err) {
+        gC.vfeRing.reset(slots);
+        if (vfe_configure_rdi0_wm(io, spec.vfe_idx, gC.ringBuf.iova,
+                                  gC.ringBuf.iova + slotBytes, frameBytes)) {
+            err = EIO;
+        }
+    }
+    if (!err) {
+        csid_start_rdi0(io, spec.csid_idx);
+        const bool colorBar = (req->flags & 1u) != 0u;
+        if (sensor_start_stream(io, spec.cci_master, camId, colorBar)) {
+            err = EIO;
+        }
+    }
+    if (err) {
+        vfe_stop(io, spec.vfe_idx);
+        csid_stop_rdi0(io, spec.csid_idx);
+        csiphy_stop(io, spec.csiphy_idx);
+        (void)sensor_power_off(io, camId);
+        unmapRingInSmmuLocked();
+        gC.lastError = err;
+        ++gC.errorCount;
+        IOLockUnlock(gC.lock);
+        IOLog("PICASSO_CAMSS start fail cam=%s chip=%x err=%d\n", spec.name, chipId, err);
+        return err;
+    }
+
+    gC.activeCamId = camId;
+    gC.activeSensorId = req->sensorId;
+    gC.slotBytes = slotBytes;
+    gC.slotCount = slots;
+    gC.frameBytes = frameBytes;
+    gC.streaming = true;
+    gC.hasPendingFrame = false;
+    gC.framesCaptured = 0;
+    gC.framesDropped = 0;
+    gC.irqCount = 0;
+    bzero(gC.slotUserHeld, sizeof(gC.slotUserHeld));
+
+    gC.workerExited = false;
+    gC.workerRunning = true;
+    thread_t t = nullptr;
+    if (kernel_thread_start(framePollWorker, nullptr, &t) == KERN_SUCCESS) {
+        thread_deallocate(t);
+    } else {
+        gC.workerRunning = false;
+        gC.workerExited = true;
+    }
+
+    gC.ringBuf.desc->retain();
+    *ringDescOut = gC.ringBuf.desc;
+
+    bzero(resp, sizeof(*resp));
+    resp->ringBytes = gC.ringBuf.bytes;
+    resp->slotBytes = slotBytes;
+    resp->slotCount = slots;
+    resp->width = spec.active_width;
+    resp->height = spec.active_height;
+    resp->stride = spec.rdi_stride;
+    resp->bayerOrder = transportBayerForCam(camId);
+    IOLockUnlock(gC.lock);
+
+    IOLog("PICASSO_CAMSS start ok sensor=%s chip=%x %ux%u stride=%u slots=%u ring=%u cpas=%x\n",
+          spec.name, chipId, resp->width, resp->height, resp->stride, slots, resp->ringBytes, rd32(gC.cpas, 0u));
+    return 0;
+}
+
+int camssDequeueFrame(const PicassoCameraDequeueReq *req, PicassoCameraDequeueResp *resp) {
+    if (!gC.lock || !req || !resp) return EINVAL;
+    IOLockLock(gC.lock);
+    if (!gC.streaming) {
+        IOLockUnlock(gC.lock);
+        return ECANCELED;
+    }
+    const uint32_t toMs = req->timeoutMs ? req->timeoutMs : 200u;
+    uint64_t dl = 0;
+    clock_interval_to_deadline(toMs, kMillisecondScale, &dl);
+    while (gC.streaming && !gC.hasPendingFrame) {
+        wait_result_t wr = IOLockSleepDeadline(gC.lock, &gC.frameWaitEvent, dl, THREAD_INTERRUPTIBLE);
+        if (wr == THREAD_TIMED_OUT || wr == THREAD_INTERRUPTED) break;
+    }
+    int err = 0;
+    if (!gC.streaming) {
+        err = ECANCELED;
+    } else if (gC.hasPendingFrame) {
+        const SensorHardwareSpec &spec = kSensorSpecs[gC.activeCamId];
+        resp->hasFrame = 1u;
+        resp->slotIndex = gC.latestSlot;
+        resp->slotOffset = gC.latestSlot * gC.slotBytes;
+        resp->filledBytes = gC.frameBytes;
+        resp->width = spec.active_width;
+        resp->height = spec.active_height;
+        resp->stride = spec.rdi_stride;
+        resp->frameSeq = gC.latestSeq;
+        resp->exposureLines = gC.exposureLines;
+        resp->gainQ8 = gC.gainQ8;
+        resp->timestampNs = gC.latestTsNs;
+        gC.hasPendingFrame = false;
+        if (resp->slotIndex < gC.slotCount) gC.slotUserHeld[resp->slotIndex] = true;
+    } else {
+        resp->hasFrame = 0u;
+        err = ETIMEDOUT;
+    }
+    IOLockUnlock(gC.lock);
+    return err;
+}
+
+int camssReleaseFrame(uint32_t slotIndex) {
+    if (!gC.lock) return ENODEV;
+    IOLockLock(gC.lock);
+    int err = (slotIndex < gC.slotCount) ? 0 : EINVAL;
+    if (!err) gC.slotUserHeld[slotIndex] = false;
+    IOLockUnlock(gC.lock);
+    return err;
+}
+
+int camssSetAe(uint32_t exposureLines, uint32_t gainQ8) {
+    if (!gC.lock) return ENODEV;
+    IOLockLock(gC.lock);
+    if (!gC.streaming) {
+        IOLockUnlock(gC.lock);
+        return ENODEV;
+    }
+    const SensorHardwareSpec &spec = kSensorSpecs[gC.activeCamId];
+    HwIo io {};
+    io.activeCciBus = spec.cci_bus;
+    int rc = sensor_set_ae(io, spec.cci_master, gC.activeCamId, exposureLines, gainQ8);
+    if (!rc) {
+        gC.exposureLines = exposureLines;
+        gC.gainQ8 = gainQ8;
+    }
+    IOLockUnlock(gC.lock);
+    return rc ? EIO : 0;
+}
+
+int camssSetFocus(uint32_t vcmPos) {
+    if (!gC.lock) return ENODEV;
+    IOLockLock(gC.lock);
+    if (!gC.streaming || gC.activeCamId != kCameraRearMain) {
+        IOLockUnlock(gC.lock);
+        return gC.streaming ? ENOTSUP : ENODEV;
+    }
+    const SensorHardwareSpec &spec = kSensorSpecs[gC.activeCamId];
+    HwIo io {};
+    io.activeCciBus = spec.cci_bus;
+    int rc = dw9807_init_and_set_focus(io, spec.cci_master, vcmPos);
+    IOLockUnlock(gC.lock);
+    return rc ? EIO : 0;
+}
+
+void camssGetStats(uint32_t *framesCaptured, uint32_t *framesDropped,
+                   uint32_t *irqCount, uint32_t *errorCount, int32_t *lastError) {
+    if (!gC.lock) return;
+    IOLockLock(gC.lock);
+    if (framesCaptured) *framesCaptured = gC.framesCaptured;
+    if (framesDropped) *framesDropped = gC.framesDropped;
+    if (irqCount) *irqCount = gC.irqCount;
+    if (errorCount) *errorCount = gC.errorCount;
+    if (lastError) *lastError = gC.lastError;
+    IOLockUnlock(gC.lock);
+}
+
+void probeAllSensorsWorker(void *, wait_result_t) {
+    IOSleep(3000);
+    IOLockLock(gC.lock);
+    if (!gC.streaming && ensureMmioLocked() && !enableParentVrmRailsLocked()) {
+        HwIo io {};
+        if (camcc_power_up_core(io)) {
+            for (uint32_t camId = 0; camId < kCameraCount; ++camId) {
+                const SensorHardwareSpec &spec = kSensorSpecs[camId];
+                io.activeCciBus = spec.cci_bus;
+                uint32_t chipId = 0;
+                int err = 0;
+                if (!camcc_enable_cci(io, spec.cci_bus) || !camcc_enable_mclk(io, spec.mclk_idx)) err = -1;
+                configureSensorTlmmMux(io, spec);
+                if (!err && sensor_power_on(io, camId)) err = -2;
+                if (!err && (!cci_reset(io) || cci_init_master(io, spec.cci_master, true))) err = -3;
+                if (!err) err = sensor_identify(io, spec.cci_master, camId, &chipId);
+                (void)sensor_power_off(io, camId);
+                IOLog("PICASSO_CAMSS probe sensor=%s cci=%u.%u addr=%02x chip=%x err=%d\n",
+                      spec.name, spec.cci_bus, spec.cci_master, spec.i2c_addr, chipId, err);
+            }
+        }
+    }
+    IOLockUnlock(gC.lock);
+    thread_terminate(current_thread());
+}
+
+constexpr PicassoCameraBackendOps kCamssOps = {
+    camssIsReady,
+    camssStartStream,
+    camssStopStream,
+    camssDequeueFrame,
+    camssReleaseFrame,
+    camssSetAe,
+    camssSetFocus,
+    camssGetStats,
+};
+
+}  // namespace
+
+extern "C" void picasso_camss_start(void) {
+    if (__atomic_exchange_n(&gC.started, 1u, __ATOMIC_ACQ_REL)) return;
+    gC.lock = IOLockAlloc();
+    if (!gC.lock) return;
+    picasso_camera_register_backend(&kCamssOps);
+
+    unsigned probe = 0;
+    PE_parse_boot_argn("picasso-cam-probe", &probe, sizeof(probe));
+    if (probe == 1u) {
+        thread_t t = nullptr;
+        if (kernel_thread_start(probeAllSensorsWorker, nullptr, &t) == KERN_SUCCESS) {
+            thread_deallocate(t);
+        }
+    }
+    IOLog("PICASSO_CAMSS registered probe=%u\n", probe);
+}

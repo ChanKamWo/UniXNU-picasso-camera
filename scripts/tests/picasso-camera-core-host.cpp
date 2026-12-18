@@ -14,6 +14,7 @@
 #include "PicassoCameraPower.h"
 #include "PicassoCameraCsiphy.h"
 #include "PicassoCameraVfe.h"
+#include "PicassoCameraSensors.h"
 
 static_assert(sizeof(PicassoCameraSensorInfo) == 64u, "SensorInfo ABI size");
 static_assert(sizeof(PicassoCameraInfoResp) == 224u, "InfoResp ABI size");
@@ -550,6 +551,87 @@ void test_csid_vfe() {
     assert(hw.vfe_read(0u, kWm0Cfg) == 0u);
 }
 
+struct MockSensorCci {
+    std::unordered_map<uint32_t, uint32_t> regs;
+    std::unordered_map<uint32_t, uint16_t> regWrites;
+    uint8_t mockRead[4] = {};
+    uint32_t writeTxns = 0;
+
+    uint32_t cci_read(uint32_t off) const {
+        for (uint32_t m = 0; m < 2u; ++m) {
+            for (uint32_t q = 0; q < 2u; ++q) {
+                if (off == cci_cur_words(m, q)) return 1u;
+            }
+            if (off == cci_read_level(m)) return 1u;
+            if (off == cci_read_data(m)) {
+                return (uint32_t(mockRead[0]) << 8) | (uint32_t(mockRead[1]) << 16) |
+                       (uint32_t(mockRead[2]) << 24);
+            }
+        }
+        auto it = regs.find(off);
+        return it == regs.end() ? 0u : it->second;
+    }
+
+    void cci_write(uint32_t off, uint32_t v) {
+        regs[off] = v;
+        for (uint32_t m = 0; m < 2u; ++m) {
+            if (off == cci_load(m, 0u) && ((v & 0x0fu) == kCciCmdSetParam)) {
+                // New write txn starts on queue 0; count SET_PARAM
+                (void)v;
+            }
+        }
+        if (off == kCciResetCmd && (v == kCciResetAll || v == 1u)) {
+            regs[kCciIrqStatus] |= kCciResetDone;
+        }
+        if (off == kCciIrqClear) regs[kCciIrqStatus] &= ~v;
+        if (off == kCciQueueStart) {
+            for (uint32_t m = 0; m < 2u; ++m) {
+                if (v & (3u << (m * 2u))) {
+                    regs[kCciIrqStatus] |= cci_st_done(m);
+                    if (v & (1u << (m * 2u))) ++writeTxns;
+                }
+            }
+        }
+    }
+    void delay_us(unsigned) {}
+};
+
+void test_sensors() {
+    assert(sizeof(kImx686InitRegs) / sizeof(kImx686InitRegs[0]) == 973u);
+    assert(sizeof(kImx686Mode4624x3472Regs) / sizeof(kImx686Mode4624x3472Regs[0]) == 89u);
+    assert(sizeof(kS5k3t2PostResetRegs) / sizeof(kS5k3t2PostResetRegs[0]) == 277u);
+    assert(sizeof(kOv8856Mode3280x2464Regs) / sizeof(kOv8856Mode3280x2464Regs[0]) == 188u);
+    assert(sensor_link_freq_hz(kCameraRearMain) == 956800000ULL);
+    assert(sensor_link_freq_hz(kCameraFront) == 300000000ULL);
+    assert(sensor_link_freq_hz(kCameraRearUltraWide) == 720000000ULL);
+
+    MockSensorCci io;
+    assert(cci_reset(io));
+    io.mockRead[0] = 0x06u; io.mockRead[1] = 0x86u;
+    uint32_t chip = 0;
+    assert(sensor_identify(io, 1u, kCameraRearMain, &chip) == 0 && chip == kImx686ChipId);
+    io.mockRead[0] = 0x31u; io.mockRead[1] = 0x42u;
+    assert(sensor_identify(io, 0u, kCameraFront, &chip) == 0 && chip == kS5k3t2ChipId);
+    io.mockRead[0] = 0x00u; io.mockRead[1] = 0x88u; io.mockRead[2] = 0x5au;
+    assert(sensor_identify(io, 0u, kCameraRearUltraWide, &chip) == 0 && chip == kOv8856ChipId);
+
+    io.writeTxns = 0u;
+    assert(sensor_start_stream(io, 0u, kCameraRearUltraWide, true) == 0);
+    assert(io.writeTxns == 7u + 188u + 1u + 6u);
+    assert(sensor_stop_stream(io, 0u, kCameraRearUltraWide) == 0);
+
+    io.writeTxns = 0u;
+    assert(sensor_start_stream(io, 0u, kCameraFront, false) == 0);
+    assert(io.writeTxns == 4u + 277u + 66u + 3u);
+    assert(sensor_stop_stream(io, 0u, kCameraFront) == 0);
+
+    io.writeTxns = 0u;
+    assert(sensor_start_stream(io, 1u, kCameraRearMain, false) == 0);
+    assert(io.writeTxns == 973u + 89u + 3u);
+    assert(dw9807_init_and_set_focus(io, 1u, 512u) == 0);
+    assert(sensor_stop_stream(io, 1u, kCameraRearMain) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -561,6 +643,7 @@ int main() {
     test_power();
     test_csiphy();
     test_csid_vfe();
-    printf("PASS: PicassoCameraCore host tests (SMMU, TLMM, CAMCC, CCI, Transport, Power, CSIPHY, VFE all passed)\n");
+    test_sensors();
+    printf("PASS: PicassoCameraCore host tests (SMMU, TLMM, CAMCC, CCI, Transport, Power, CSIPHY, VFE, Sensors all passed)\n");
     return 0;
 }

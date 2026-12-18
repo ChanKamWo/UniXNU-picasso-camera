@@ -14,25 +14,14 @@
 #include <string.h>
 #include "PicassoCameraRegs.h"
 #include "PicassoCameraTransport.h"
+#include "PicassoCameraBackend.h"
 #include "PicassoFlash.h"
 #include "PicassoFlashCore.h"
-
-struct PicassoCameraBackendOps {
-    int (*isReady)(void);
-    int (*startStream)(const PicassoCameraStartReq *, PicassoCameraStartResp *, IOMemoryDescriptor **ringDescOut);
-    int (*stopStream)(void);
-    int (*dequeueFrame)(const PicassoCameraDequeueReq *, PicassoCameraDequeueResp *);
-    int (*releaseFrame)(uint32_t slotIndex);
-    int (*setAe)(uint32_t exposureLines, uint32_t gainQ8);
-    int (*setFocus)(uint32_t vcmPos);
-    void (*getStats)(uint32_t *framesCaptured, uint32_t *framesDropped, uint32_t *irqCount, uint32_t *errorCount, int32_t *lastError);
-};
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void picasso_camera_static_init(void) __asm__("__GLOBAL__sub_I_PicassoCameraService.cpp");
 void picasso_camera_service_start(void);
-void picasso_camera_register_backend(const PicassoCameraBackendOps *ops);
 }
 
 class AppleH13CamInUserClient;

@@ -34,6 +34,7 @@ void picasso_pr13_start(void);
 void picasso_backlight_start(IOService *);
 void picasso_flash_start(void);
 void picasso_camera_service_start(void);
+void picasso_camss_start(void);
 void picasso_power_start(void);
 void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 bool native_gop_glue_start(IOService *nub);
@@ -456,6 +457,7 @@ extern "C" void native_legacy_display_late_probe(void) {
         picasso_backlight_start(display);
         picasso_flash_start();
         picasso_camera_service_start();
+        picasso_camss_start();
         picasso_pr13_start();
     }
     else {
