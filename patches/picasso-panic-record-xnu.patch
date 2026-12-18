@@ -4,7 +4,7 @@
  extern void console_write_unbuffered(char);
  /* Optional when this console patch is used without the ArmCpu archive. */
  extern volatile uint64_t armcpu_timer_interrupts __attribute__((weak_import));
-+extern uint32_t picasso_wifi_down_stage __attribute__((weak_import));
++uint32_t picasso_wifi_down_stage = 0;
  
  /* ------------------------------------------------------------------ */
  /* Console mirror ring: any context, best effort, never waits.        */

@@ -386,10 +386,20 @@ jobs:
               BIN=$(find /tmp/cmcap_extract -type f | head -1)
               if [ -n "$BIN" ]; then
                 nm -gU "$BIN" 2>&1 | grep -iE 'FigCapture|CamIn|ISP|Torch|Flash' >> "$AUDIT" 2>&1
-                echo "--- FigCaptureGetCaptureDeviceCreateFunction disass ---" >> "$AUDIT" 2>&1
+                echo "--- nm symbols (FigFlashlight/Torch/CamIn) ---" >> "$AUDIT" 2>&1
+                nm -m "$BIN" 2>&1 | grep -iE 'FigFlashlight|Torch|CaptureDeviceCreate|CamIn|BWFigCaptureDeviceVendor' | head -120 >> "$AUDIT" 2>&1
+                echo "--- FigCaptureGetCaptureDeviceCreateFunction disass (full) ---" >> "$AUDIT" 2>&1
                 ipsw dyld disass "$CACHE" --image CMCapture --symbol FigCaptureGetCaptureDeviceCreateFunction >> "$AUDIT" 2>&1
-                otool -tv "$BIN" 2>&1 | grep -A 120 'FigCaptureGetCaptureDeviceCreateFunction' | head -130 >> "$AUDIT" 2>&1
-                strings -a "$BIN" 2>&1 | grep -iE 'MediaCapture|AppleH|AppleCamera|H[0-9]+ISP|D22|CameraSetup|AVCaptureSession' | sort -u | head -120 >> "$AUDIT" 2>&1
+                otool -tv "$BIN" 2>&1 | awk '/^_FigCaptureGetCaptureDeviceCreateFunction:/{p=1;n=0} p{print; n++; if(n>260) exit}' >> "$AUDIT" 2>&1
+                strings -a "$BIN" 2>&1 | grep -iE 'MediaCapture|AppleH|AppleCamera|H[0-9]+ISP|D22|CameraSetup|AVCaptureSession|FigFlashlight|TorchLevel' | sort -u | head -160 >> "$AUDIT" 2>&1
+              fi
+              echo "=== ipsw dyld extract H10ISP.mediacapture ===" >> "$AUDIT" 2>&1
+              mkdir -p /tmp/cmcap_extract_h10
+              ipsw dyld extract "$CACHE" H10ISP.mediacapture -o /tmp/cmcap_extract_h10 >> "$AUDIT" 2>&1
+              H10BIN=$(find /tmp/cmcap_extract_h10 -type f | head -1)
+              if [ -n "$H10BIN" ]; then
+                ls -lh "$H10BIN" >> "$AUDIT" 2>&1
+                nm -gU "$H10BIN" 2>&1 >> "$AUDIT" 2>&1
               fi
             fi
           fi

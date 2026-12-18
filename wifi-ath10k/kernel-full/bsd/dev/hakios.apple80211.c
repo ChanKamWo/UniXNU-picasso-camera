@@ -87,7 +87,7 @@ static const char interface_name[16] = "en0";   /* (bsd/dev/hakios.net.c makes o
  * Publish in RAM without invoking the console or taking another driver lock. */
 enum { DOWN_ENTER = 1, DOWN_ALLOCATED, DOWN_STATE_RETURNED, DOWN_SSID,
        DOWN_BSSID, DOWN_LINK, DOWN_DONE };
-uint32_t picasso_wifi_down_stage;
+extern uint32_t picasso_wifi_down_stage;
 
 static void
 down_stage(int status, uint32_t stage)
