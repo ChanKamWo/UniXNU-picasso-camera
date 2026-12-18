@@ -1,8 +1,11 @@
 out/
 .cache/
 *.img
+*.sparse.img
 *.fd
 build/
+backups/
+.superpowers/
 .DS_Store
 __pycache__/
 *.py[cod]
