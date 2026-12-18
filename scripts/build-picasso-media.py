@@ -33,13 +33,14 @@ def main():
     original_build = payload.build
     def build(ctx, kernel=None):
         spec = ctx.board['payload']
-        if spec['size_mib'] != 60:
+        if spec['size_mib'] not in (60, 64):
             raise ValueError('Changed base payload capacity')
+        base_mib = spec['size_mib']
         spec['size_mib'] = media.PAYLOAD_MIB
         try:
             return original_build(ctx, kernel)
         finally:
-            spec['size_mib'] = 60
+            spec['size_mib'] = base_mib
     payload.build = build
     extra = ['--owner-trust-cache', str(work/'media/media-trust.bundle'), '--gpu-addon', str(media.addon(work))]
     for arg in ['picasso-audio-addon=1', *media.GPU_ARGS]:

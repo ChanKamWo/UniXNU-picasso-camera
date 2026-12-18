@@ -51,7 +51,7 @@ def main():
             board_text, count = re.subn(rf'{key} = "[^"]*"', f'{key} = "{value}"', board_text, count=1)
             if count != 1:
                 raise ValueError(f'Board field missing: {key}')
-    board_text, count = re.subn(r'size_mib = 60\b', 'size_mib = 80', board_text, count=1)
+    board_text, count = re.subn(r'size_mib = (?:60|64)\b', 'size_mib = 80', board_text, count=1)
     if count != 1:
         raise ValueError('Expected current 60 MiB payload layout')
     # The experiment uses physical touch; omit repeated synthetic swipe trials
