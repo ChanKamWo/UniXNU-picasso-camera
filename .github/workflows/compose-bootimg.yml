@@ -261,6 +261,143 @@ jobs:
           hdiutil detach "$MNT" >/dev/null 2>&1
           exit 0
 
+      - name: Audit 20H392 CMCapture and MediaCapture dyld shared cache
+        run: |
+          set +e
+          mkdir -p out/picasso/logs
+          AUDIT="out/picasso/logs/cmcapture-20h392-audit.txt"
+          : > "$AUDIT"
+          DMG="out/ipsw/$PICASSO_IPSW_BUILD/$PICASSO_OS_MEMBER"
+          SYS=$(python3 ./unixnu ipsw fetch Cryptex1,SystemOS 2>&1 | grep -v '^$' | tail -1)
+          MNT_OS="$RUNNER_TEMP/cam_audit_os"
+          MNT_SYS="$RUNNER_TEMP/cam_audit_sys"
+          rm -rf "$MNT_OS" "$MNT_SYS"; mkdir -p "$MNT_OS" "$MNT_SYS"
+          hdiutil attach -nobrowse -owners on -readonly -noautofsck -mountpoint "$MNT_OS" "$DMG" >>"$AUDIT" 2>&1
+          if [ -e "$SYS" ]; then
+            hdiutil attach -nobrowse -owners on -readonly -noautofsck -mountpoint "$MNT_SYS" "$SYS" >>"$AUDIT" 2>&1
+          fi
+          {
+            echo "=== /System/Library/MediaCapture (OS & SystemOS) ==="
+            ls -la "$MNT_OS/System/Library/MediaCapture" 2>&1
+            ls -la "$MNT_SYS/System/Library/MediaCapture" 2>&1
+            echo "=== /System/Library/Caches/com.apple.dyld ==="
+            ls -la "$MNT_OS/System/Library/Caches/com.apple.dyld" 2>&1
+            ls -la "$MNT_SYS/System/Library/Caches/com.apple.dyld" 2>&1
+            echo "=== /usr/libexec camera daemons ==="
+            ls -la "$MNT_OS/usr/libexec" 2>&1 | grep -i cam || true
+            ls -la "$MNT_OS/usr/sbin/mediaserverd" 2>&1
+            echo "=== mediaserverd entitlements ==="
+            codesign -d --entitlements :- "$MNT_OS/usr/sbin/mediaserverd" 2>&1
+            echo "=== com.apple.mediaserverd.plist ==="
+            plutil -p "$MNT_OS/System/Library/LaunchDaemons/com.apple.mediaserverd.plist" 2>&1
+            echo "=== CMCapture.framework plists (D22 / all) ==="
+            for BASE in "$MNT_OS" "$MNT_SYS"; do
+              FW="$BASE/System/Library/PrivateFrameworks/CMCapture.framework"
+              if [ -d "$FW" ]; then
+                echo "--- Found CMCapture.framework under $BASE ---"
+                find "$FW" -maxdepth 3 -ls 2>&1
+                for P in $(find "$FW" -name '*.plist' \( -path '*D22*' -o -name 'CameraSetup*' -o -name 'AVCaptureSession*' \) 2>/dev/null | sort); do
+                  echo "--- PLIST: $P ---"
+                  plutil -p "$P" 2>&1
+                done
+              fi
+            done
+          } >> "$AUDIT" 2>&1
+
+          python3 - "$MNT_OS" "$MNT_SYS" >> "$AUDIT" 2>&1 <<'PYAUDIT'
+          import pathlib, re, struct, sys
+          roots = [pathlib.Path(p) for p in sys.argv[1:] if pathlib.Path(p).exists()]
+          caches = []
+          for r in roots:
+              dyld_dir = r / 'System/Library/Caches/com.apple.dyld'
+              if dyld_dir.exists():
+                  for p in sorted(dyld_dir.iterdir()):
+                      if 'dyld_shared_cache' in p.name and '.' not in p.name.replace('dyld_shared_cache_', ''):
+                          caches.append(p)
+              # Also catch subcaches or main cache
+              for p in sorted(dyld_dir.glob('dyld_shared_cache*')) if dyld_dir.exists() else []:
+                  if p not in caches:
+                      caches.append(p)
+          print('=== Found dyld cache files ===')
+          for c in caches:
+              print(c, c.stat().st_size if c.is_file() else 'not-file')
+
+          main_caches = [c for c in caches if c.is_file() and c.name.count('.') == 0]
+          for c in main_caches:
+              print(f'=== Parsing header of {c} ===')
+              with c.open('rb') as f:
+                  hdr = f.read(512)
+                  magic = hdr[:16].split(b'\0', 1)[0]
+                  mappingOffset, mappingCount, imagesOffsetOld, imagesCountOld = struct.unpack_from('<IIII', hdr, 16)
+                  imagesOffset, imagesCount = struct.unpack_from('<II', hdr, 0x1c0) if len(hdr) >= 0x1c8 else (0, 0)
+                  print(f'magic={magic} imagesOld=({hex(imagesOffsetOld)}, {imagesCountOld}) imagesNew=({hex(imagesOffset)}, {imagesCount})')
+                  off, cnt = (imagesOffset, imagesCount) if imagesCount > 0 else (imagesOffsetOld, imagesCountOld)
+                  if cnt > 0 and cnt < 20000:
+                      f.seek(off)
+                      tbl = f.read(cnt * 32)
+                      paths = []
+                      for i in range(cnt):
+                          path_off = struct.unpack_from('<I', tbl, i * 32 + 24)[0]
+                          f.seek(path_off)
+                          raw = f.read(256).split(b'\0', 1)[0].decode('utf-8', errors='replace')
+                          paths.append(raw)
+                      print(f'Total cached images: {len(paths)}')
+                      for p in paths:
+                          if re.search(r'mediacapture|cmcapture|camera|isp|flashlight|celestial', p, re.I):
+                              print('  CACHED_IMG:', p)
+
+          print('=== Regex scan across all dyld_shared_cache* files ===')
+          pat_mc = re.compile(rb'/System/Library/MediaCapture/[A-Za-z0-9._-]+')
+          pat_cam = re.compile(rb'AppleH[0-9]+CamIn[A-Za-z0-9_]*|FigCaptureGetCaptureDeviceCreateFunction|H[0-9]+ISPCaptureDeviceCreate|ISPCaptureDeviceCreate')
+          found_mc, found_cam = set(), set()
+          for c in caches:
+              if not c.is_file():
+                  continue
+              with c.open('rb') as f:
+                  while True:
+                      chunk = f.read(16 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      for m in pat_mc.findall(chunk):
+                          found_mc.add(m.decode('ascii', errors='replace'))
+                      for m in pat_cam.findall(chunk):
+                          found_cam.add(m.decode('ascii', errors='replace'))
+                      if len(chunk) < 16 * 1024 * 1024:
+                          break
+                      f.seek(-256, 1)
+          for x in sorted(found_mc):
+              print('  STR_MC:', x)
+          for x in sorted(found_cam):
+              print('  STR_CAM:', x)
+          PYAUDIT
+
+          # Optional ipsw disassembly of FigCaptureGetCaptureDeviceCreateFunction
+          CACHE=$(find "$MNT_OS/System/Library/Caches/com.apple.dyld" "$MNT_SYS/System/Library/Caches/com.apple.dyld" -maxdepth 1 -type f -name 'dyld_shared_cache_*' ! -name '*.*' 2>/dev/null | head -1)
+          if [ -n "$CACHE" ]; then
+            echo "=== dyld_shared_cache_util / ipsw check on $CACHE ===" >> "$AUDIT" 2>&1
+            if command -v dyld_shared_cache_util >/dev/null 2>&1; then
+              dyld_shared_cache_util -list "$CACHE" 2>&1 | grep -iE 'mediacapture|cmcapture|camera|isp' >> "$AUDIT" 2>&1
+            fi
+            brew install blacktop/tap/ipsw >>"$AUDIT" 2>&1 || true
+            if command -v ipsw >/dev/null 2>&1; then
+              echo "=== ipsw dyld extract CMCapture ===" >> "$AUDIT" 2>&1
+              mkdir -p /tmp/cmcap_extract
+              ipsw dyld extract "$CACHE" CMCapture -o /tmp/cmcap_extract >> "$AUDIT" 2>&1
+              BIN=$(find /tmp/cmcap_extract -type f | head -1)
+              if [ -n "$BIN" ]; then
+                nm -gU "$BIN" 2>&1 | grep -iE 'FigCapture|CamIn|ISP|Torch|Flash' >> "$AUDIT" 2>&1
+                echo "--- FigCaptureGetCaptureDeviceCreateFunction disass ---" >> "$AUDIT" 2>&1
+                ipsw dyld disass "$CACHE" --image CMCapture --symbol FigCaptureGetCaptureDeviceCreateFunction >> "$AUDIT" 2>&1
+                otool -tv "$BIN" 2>&1 | grep -A 120 'FigCaptureGetCaptureDeviceCreateFunction' | head -130 >> "$AUDIT" 2>&1
+                strings -a "$BIN" 2>&1 | grep -iE 'MediaCapture|AppleH|AppleCamera|H[0-9]+ISP|D22|CameraSetup|AVCaptureSession' | sort -u | head -120 >> "$AUDIT" 2>&1
+              fi
+            fi
+          fi
+          hdiutil detach "$MNT_OS" >/dev/null 2>&1
+          hdiutil detach "$MNT_SYS" >/dev/null 2>&1
+          ls -lh "$AUDIT"
+          exit 0
+
       - name: Inspect the OS cryptex for WebKit content
         run: |
           set +e
