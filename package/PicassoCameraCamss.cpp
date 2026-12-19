@@ -490,6 +490,11 @@ const char *powerUpCamccCoreLogged(HwIo &io) {
               io.camcc_read(kCamCcPll3), io.camcc_read(kCamCcPll3 + 0x38u));
         return "pll3";
     }
+    if (!camcc_enable_lucid_pll(io, kCamCcPll4, kCamCcPll3Cfg)) {
+        IOLog("PICASSO_CAMSS pll-fail name=pll4 mode=%x op=%x\n",
+              io.camcc_read(kCamCcPll4), io.camcc_read(kCamCcPll4 + 0x38u));
+        return "pll4";
+    }
     if (!camcc_set_rcg(io, kRcgSlowAhb, 3u, 9u)) return "rcg_slow_ahb";
     if (!camcc_set_rcg(io, kRcgFastAhb, 2u, 7u)) return "rcg_fast_ahb";
     if (!camcc_set_rcg(io, kRcgCamnocAxi, 5u, 3u)) return "rcg_camnoc_axi";
@@ -691,6 +696,12 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
 
     HwIo io {};
     io.activeCciBus = spec.cci_bus;
+    bool csiphyClkOk = false;
+    bool vfeClkOk = false;
+    bool sensorPowered = false;
+    bool csiphyConfigured = false;
+    bool csidConfigured = false;
+    bool vfeConfigured = false;
     if (!err) {
         const char *ccFail = powerUpCamccCoreLogged(io);
         if (ccFail) {
@@ -711,6 +722,8 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         if (f) {
             err = EIO;
             failStage = f;
+        } else {
+            csiphyClkOk = true;
         }
     }
     if (!err) {
@@ -718,12 +731,15 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         if (f) {
             err = EIO;
             failStage = f;
+        } else {
+            vfeClkOk = true;
         }
     }
 
     if (!err) {
         configureSensorTlmmMux(io, spec);
         if (sensor_power_on(io, camId)) { err = EIO; failStage = "power"; }
+        else { sensorPowered = true; }
     }
     if (!err && (!cci_reset(io) || cci_init_master(io, spec.cci_master, true))) {
         err = EIO;
@@ -743,15 +759,21 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         if (csiphy_configure(io, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios, linkHz)) {
             err = EIO;
             failStage = "csiphy_cfg";
-        } else if (!csid_reset(io, spec.csid_idx)) {
-            err = EIO;
-            failStage = "csid_rst";
-        } else if (csid_configure_rdi0(io, spec.csid_idx, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios)) {
-            err = EIO;
-            failStage = "csid_cfg";
-        } else if (!vfe_reset(io, spec.vfe_idx)) {
-            err = EIO;
-            failStage = "vfe_rst";
+        } else {
+            csiphyConfigured = true;
+            if (!csid_reset(io, spec.csid_idx)) {
+                err = EIO;
+                failStage = "csid_rst";
+            } else if (csid_configure_rdi0(io, spec.csid_idx, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios)) {
+                err = EIO;
+                failStage = "csid_cfg";
+            } else {
+                csidConfigured = true;
+                if (!vfe_reset(io, spec.vfe_idx)) {
+                    err = EIO;
+                    failStage = "vfe_rst";
+                }
+            }
         }
     }
     if (!err) {
@@ -760,6 +782,8 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
                                   gC.ringBuf.iova + slotBytes, frameBytes)) {
             err = EIO;
             failStage = "vfe";
+        } else {
+            vfeConfigured = true;
         }
     }
     if (!err) {
@@ -771,10 +795,10 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         }
     }
     if (err) {
-        vfe_stop(io, spec.vfe_idx);
-        csid_stop_rdi0(io, spec.csid_idx);
-        csiphy_stop(io, spec.csiphy_idx);
-        (void)sensor_power_off(io, camId);
+        if (vfeClkOk && vfeConfigured) vfe_stop(io, spec.vfe_idx);
+        if (vfeClkOk && csidConfigured) csid_stop_rdi0(io, spec.csid_idx);
+        if (csiphyClkOk && csiphyConfigured) csiphy_stop(io, spec.csiphy_idx);
+        if (sensorPowered) (void)sensor_power_off(io, camId);
         unmapRingInSmmuLocked();
         gC.lastError = err;
         ++gC.errorCount;
