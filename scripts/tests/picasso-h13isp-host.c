@@ -69,8 +69,8 @@ struct MockCFObj {
     int32_t numI32;
     float numF;
     int isFloat;
-    const void *items[48];
-    const void *keys[48];
+    const void *items[64];
+    const void *keys[64];
     int32_t count;
     const struct MockCMBaseVTable *vt;
     void *derived;
@@ -197,7 +197,7 @@ CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef alloc, CFIndex capacity, c
 }
 
 void CFArrayAppendValue(CFMutableArrayRef arr, const void *val) {
-    assert(arr->count < 48);
+    assert(arr->count < 64);
     arr->items[arr->count++] = CFRetain(val);
 }
 
@@ -213,7 +213,7 @@ CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex c
 }
 
 void CFDictionarySetValue(CFMutableDictionaryRef d, const void *k, const void *v) {
-    assert(d->count < 48);
+    assert(d->count < 64);
     d->keys[d->count] = CFRetain(k);
     d->items[d->count] = CFRetain(v);
     d->count++;
@@ -482,10 +482,41 @@ int main(void) {
     assert(devClk != NULL);
     CFRelease(devClk);
 
+    CFTypeRef syncGroups = NULL;
+    assert(devBase->copyProperty(dev, CFSTR("SynchronizedStreamsGroups"), kCFAllocatorDefault, &syncGroups) == 0);
+    assert(syncGroups && CFArrayGetCount((CFArrayRef)syncGroups) == 0);
+    CFRelease(syncGroups);
+
+    CFTypeRef unitInfo = NULL;
+    assert(devBase->copyProperty(dev, CFSTR("UnitInfo"), kCFAllocatorDefault, &unitInfo) == 0);
+    assert(unitInfo && CFDictionaryGetValue((CFDictionaryRef)unitInfo, CFSTR("ISPVersion")) != NULL);
+    CFRelease(unitInfo);
+
     CFTypeRef pt = NULL;
     assert(stBase->copyProperty(back, CFSTR("PortType"), kCFAllocatorDefault, &pt) == 0);
     assert(CFEqual(pt, CFSTR("PortTypeBack")));
     CFRelease(pt);
+
+    CFTypeRef modInfo = NULL;
+    assert(stBase->copyProperty(back, CFSTR("ModuleInfo"), kCFAllocatorDefault, &modInfo) == 0);
+    assert(modInfo && CFDictionaryGetValue((CFDictionaryRef)modInfo, CFSTR("SensorID")) != NULL);
+    CFRelease(modInfo);
+
+    CFTypeRef sensorIdNum = NULL;
+    int32_t sidVal = 0;
+    assert(stBase->copyProperty(back, CFSTR("SensorID"), kCFAllocatorDefault, &sensorIdNum) == 0);
+    assert(CFNumberGetValue((CFNumberRef)sensorIdNum, kCFNumberSInt32Type, &sidVal) && sidVal == 0x0343);
+    CFRelease(sensorIdNum);
+
+    CFTypeRef torchSup = NULL;
+    assert(stBase->copyProperty(back, CFSTR("TorchSupported"), kCFAllocatorDefault, &torchSup) == 0);
+    assert(torchSup == kCFBooleanTrue);
+    CFRelease(torchSup);
+
+    CFTypeRef flashSup = NULL;
+    assert(stBase->copyProperty(back, CFSTR("FlashSupported"), kCFAllocatorDefault, &flashSup) == 0);
+    assert(flashSup == kCFBooleanTrue);
+    CFRelease(flashSup);
 
     CFTypeRef uid = NULL;
     assert(stBase->copyProperty(back, CFSTR("UniqueID"), kCFAllocatorDefault, &uid) == 0);
