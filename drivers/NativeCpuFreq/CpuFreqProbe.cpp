@@ -57,6 +57,12 @@ extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import))
 // Live touch-pipeline counters: the panel probe owns the frame count and the physical-contact state,
 // the HID driver owns the reports and the edge counters, and the boot stubs define the rest weakly.
 extern volatile uint32_t native_novatek_touch_frames, native_touch_hid_reports;
+extern volatile uint32_t native_novatek_touch_valid __attribute__((weak_import));
+extern volatile uint32_t native_novatek_touch_irq_stats[3] __attribute__((weak_import));
+extern volatile uint32_t native_novatek_touch_nonzero __attribute__((weak_import));
+extern volatile uint32_t native_novatek_touch_rejects __attribute__((weak_import));
+extern volatile uint32_t native_novatek_touch_raw0 __attribute__((weak_import));
+extern volatile uint32_t native_novatek_touch_raw1 __attribute__((weak_import));
 extern volatile uint32_t native_touch_count, native_touch_physical_active;
 extern volatile uint32_t native_touch_edge_stats[4];
 // IPC census rows (patches/picasso-ipc-census-xnu.patch), declared under the patch's own gate so the
@@ -367,9 +373,17 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t f = native_novatek_touch_frames, h = native_touch_hid_reports;
                 const uint32_t e1 = native_touch_edge_stats[1], e2 = native_touch_edge_stats[2];
                 const uint32_t e3 = native_touch_edge_stats[3];
-                printf("TOUCH d_frames=%u d_hid=%u d_begin=%u d_edge=%u d_skip=%u phys=%u count=%u\n",
+                printf("TOUCH d_frames=%u d_hid=%u d_begin=%u d_edge=%u d_skip=%u phys=%u count=%u valid=%u irq=%u/%u/%u nz=%u rej=%u raw=%08x/%08x\n",
                        f - lf, h - lh, e1 - le1, e2 - le2, e3 - le3,
-                       (unsigned)native_touch_physical_active, (unsigned)native_touch_count);
+                       (unsigned)native_touch_physical_active, (unsigned)native_touch_count,
+                       &native_novatek_touch_valid ? native_novatek_touch_valid : 0u,
+                       &native_novatek_touch_irq_stats ? native_novatek_touch_irq_stats[0] : 0u,
+                       &native_novatek_touch_irq_stats ? native_novatek_touch_irq_stats[1] : 0u,
+                       &native_novatek_touch_irq_stats ? native_novatek_touch_irq_stats[2] : 0u,
+                       &native_novatek_touch_nonzero ? native_novatek_touch_nonzero : 0u,
+                       &native_novatek_touch_rejects ? native_novatek_touch_rejects : 0u,
+                       &native_novatek_touch_raw0 ? native_novatek_touch_raw0 : 0u,
+                       &native_novatek_touch_raw1 ? native_novatek_touch_raw1 : 0u);
                 lf = f; lh = h; le1 = e1; le2 = e2; le3 = e3;
             }
 #if DEVELOPMENT || DEBUG

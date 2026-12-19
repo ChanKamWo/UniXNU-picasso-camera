@@ -131,9 +131,12 @@
 #define TB_TLMM_INTR_ENABLE (1u << 0)
 #define TB_TLMM_INTR_POL_HIGH (1u << 1)
 #define TB_TLMM_INTR_DETECT_RISING (1u << 2)
+#define TB_TLMM_INTR_DETECT_FALLING (2u << 2)
+#define TB_TLMM_INTR_DETECT_BOTH (3u << 2)
 #define TB_TLMM_INTR_RAW_STATUS (1u << 4)
 #define TB_TLMM_INTR_TARGET_APPS (3u << 5)
-#define TB_TLMM_INTR_CFG (TB_TLMM_INTR_ENABLE | TB_TLMM_INTR_POL_HIGH | TB_TLMM_INTR_DETECT_RISING | \
+// Match 1366e89f Linux DT (novatek,irq-gpio = <&tlmm 5 0x2001>, irq 165 falling): Qualcomm TLMM NEG_EDGE uses POL_HIGH | DETECT_FALLING.
+#define TB_TLMM_INTR_CFG (TB_TLMM_INTR_ENABLE | TB_TLMM_INTR_POL_HIGH | TB_TLMM_INTR_DETECT_FALLING | \
                           TB_TLMM_INTR_RAW_STATUS | TB_TLMM_INTR_TARGET_APPS)
 
 // SPI. The touch node gives spi-max-frequency = <0x4c4b40> = 5 MHz (picasso.dts:24461) and no spi-cpha/spi-cpol,
@@ -183,7 +186,7 @@ static inline uint32_t tb_pin_cfg(unsigned function, unsigned drive_code, unsign
 #define TB_PIN_CFG_SPI (tb_pin_cfg(TB_FUNC_QUP11, TB_DRIVE_6MA, TB_PULL_NONE, 0))
 #define TB_PIN_CFG_SPI_CS (tb_pin_cfg(TB_FUNC_QUP11, TB_DRIVE_6MA, TB_PULL_NONE, 0))
 #define TB_PIN_CFG_RESET (tb_pin_cfg(TB_FUNC_GPIO, TB_DRIVE_6MA, TB_PULL_UP, 1))
-#define TB_PIN_CFG_IRQ (tb_pin_cfg(TB_FUNC_GPIO, TB_DRIVE_6MA, TB_PULL_DOWN, 0))
+#define TB_PIN_CFG_IRQ (tb_pin_cfg(TB_FUNC_GPIO, TB_DRIVE_6MA, TB_PULL_UP, 0))
 
 // GCC page/offset split: register constants above are offsets from TB_GCC_BASE; the probe maps 4 KiB pages.
 static inline uint64_t tb_gcc_page(uint32_t reg) { return TB_GCC_BASE + (reg & ~0xfffu); }

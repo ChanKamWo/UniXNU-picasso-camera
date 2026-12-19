@@ -24,7 +24,7 @@ constexpr uint32_t kOv8856ChipId = 0x00885au;
 
 constexpr uint64_t sensor_link_freq_hz(uint32_t cameraId) {
     if (cameraId == kCameraRearMain) return 956800000ULL;
-    if (cameraId == kCameraFront) return 300000000ULL;
+    if (cameraId == kCameraFront) return 563200000ULL;
     return 720000000ULL;
 }
 

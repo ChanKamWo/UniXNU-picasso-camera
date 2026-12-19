@@ -56,6 +56,7 @@ volatile int native_novatek_touch_last_x = -1, native_novatek_touch_last_y = -1;
 volatile uint32_t native_novatek_touch_id[6];
 volatile uint32_t native_novatek_touch_dfshz[TB_DFS_LEVELS];
 volatile uint32_t native_novatek_touch_irq_stats[3];   // [0] 0 not armed, 1 armed, 2 attach failed, [1] handled
+volatile uint32_t native_novatek_touch_nonzero, native_novatek_touch_rejects, native_novatek_touch_raw0, native_novatek_touch_raw1;
 
 // Firmware is supplied by the integrator (weak symbols or the setter below); no vendor blob is stored in this tree.
 extern const uint8_t native_novatek_touch_firmware[] __attribute__((weak_import));
@@ -352,8 +353,11 @@ bool enableClocks(Session &s) {
         pinConfig(s, TB_GPIO_SPI_MISO, TB_PIN_CFG_SPI);
         pinConfig(s, TB_GPIO_SPI_MOSI, TB_PIN_CFG_SPI);
         pinConfig(s, TB_GPIO_SPI_CS, TB_PIN_CFG_SPI_CS);
+        unsigned irqPull = TB_PULL_UP;
+        PE_parse_boot_argn("sheng-touch-irq-pull", &irqPull, sizeof irqPull);
+        if (irqPull > TB_PULL_UP) irqPull = TB_PULL_UP;
         pinConfig(s, TB_GPIO_RESET, TB_PIN_CFG_RESET);
-        pinConfig(s, TB_GPIO_IRQ, TB_PIN_CFG_IRQ);
+        pinConfig(s, TB_GPIO_IRQ, tb_pin_cfg(TB_FUNC_GPIO, TB_DRIVE_6MA, irqPull, 0));
         wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, 1);
         s.info[9] = rd32(tlmmPin(s, TB_GPIO_SPI_CLK), 0);
         s.info[10] = rd32(tlmmPin(s, TB_GPIO_SPI_MISO), 0);
@@ -477,17 +481,26 @@ static void touchIrq(void *) {
 }
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *)
     __attribute__((weak_import));
-bool armTouchIrq(Session &s) {
+bool armTouchIrq(Session &s, uint32_t *outCfg) {
     if (gSkipTlmm) { native_novatek_touch_irq_stats[0] = 3; return false; }   // no TLMM: poll only
+    unsigned irqEdge = 2;   // 1=rising, 2=falling (default for 1366e89f), 3=both
+    PE_parse_boot_argn("sheng-touch-irq-edge", &irqEdge, sizeof irqEdge);
+    if (irqEdge < 1 || irqEdge > 3) irqEdge = 2;
+    const uint32_t detect = irqEdge == 1 ? TB_TLMM_INTR_DETECT_RISING
+                          : irqEdge == 3 ? TB_TLMM_INTR_DETECT_BOTH
+                                         : TB_TLMM_INTR_DETECT_FALLING;
+    const uint32_t icfg = TB_TLMM_INTR_ENABLE | TB_TLMM_INTR_POL_HIGH | detect |
+                          TB_TLMM_INTR_RAW_STATUS | TB_TLMM_INTR_TARGET_APPS;
+    if (outCfg) *outCfg = icfg;
     volatile uint32_t *pin = reinterpret_cast<volatile uint32_t *>(tlmmPin(s, TB_GPIO_IRQ));
     gIrqPin = pin;
-    pin[TB_TLMM_INTR_CFG_OFFSET / 4] = TB_TLMM_INTR_CFG & ~TB_TLMM_INTR_ENABLE;
+    pin[TB_TLMM_INTR_CFG_OFFSET / 4] = icfg & ~TB_TLMM_INTR_ENABLE;
     pin[TB_TLMM_INTR_STATUS_OFFSET / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     if (!armcpu_spi_attach) { native_novatek_touch_irq_stats[0] = 2; return false; }
     const int rc = armcpu_spi_attach(TB_TLMM_SUMMARY_INTID, false, touchIrq, nullptr, nullptr, nullptr);
     if (rc) { native_novatek_touch_irq_stats[0] = 2; return false; }
-    pin[TB_TLMM_INTR_CFG_OFFSET / 4] = TB_TLMM_INTR_CFG;   // enable last
+    pin[TB_TLMM_INTR_CFG_OFFSET / 4] = icfg;   // enable last
     native_novatek_touch_irq_stats[0] = 1;
     return true;
 }
@@ -584,13 +597,89 @@ int sampleContacts(struct nvt_chip *chip, const struct nvt_contact *last, int la
     return n != lastN || memcmp(out, last, sizeof(out[0]) * static_cast<size_t>(n)) != 0;
 }
 
+static uint32_t packRaw32(const uint8_t *b) {
+    return (static_cast<uint32_t>(b[0]) << 24) |
+           (static_cast<uint32_t>(b[1]) << 16) |
+           (static_cast<uint32_t>(b[2]) << 8) |
+           static_cast<uint32_t>(b[3]);
+}
+
+// Loop wrapper keeping parseReport/sameFingerSet/sampleContacts untouched for check-picasso-novatek.py extraction.
+int sampleContactsLoop(struct nvt_chip *chip, const struct nvt_contact *last, int lastN,
+    struct nvt_contact *out, int &n, bool singleRead, bool rawLog) {
+    static unsigned rawPrinted;
+    uint8_t report[NVT_REPORT_LEN];
+    if (nvt_read_report(chip, report)) return NVT_ERR_BUS;
+    bool anyNz = false;
+    for (unsigned i = 0; i < NVT_REPORT_POINTS * 6; ++i) {
+        if (report[i]) { anyNz = true; break; }
+    }
+    if (anyNz) {
+        ++native_novatek_touch_nonzero;
+        native_novatek_touch_raw0 = packRaw32(report);
+        native_novatek_touch_raw1 = packRaw32(report + 4);
+    }
+    if (!parseReport(report, out, n)) {
+        ++native_novatek_touch_rejects;
+        if (rawLog && rawPrinted < 16) {
+            ++rawPrinted;
+            printf("PICASSO_NVT raw reason=parse b=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                   report[0], report[1], report[2], report[3],
+                   report[4], report[5], report[6], report[7],
+                   report[8], report[9], report[10], report[11]);
+        }
+        return 0;
+    }
+    if (n == lastN && !memcmp(out, last, sizeof(out[0]) * static_cast<size_t>(n))) return 0;
+    if (singleRead) return 1;
+    uint8_t again[NVT_REPORT_LEN];
+    struct nvt_contact newer[NVT_REPORT_POINTS];
+    int newerN = 0;
+    if (nvt_read_report(chip, again)) return NVT_ERR_BUS;
+    if (!parseReport(again, newer, newerN) || !sameFingerSet(out, n, newer, newerN)) {
+        ++native_novatek_touch_rejects;
+        if (rawLog && rawPrinted < 16) {
+            ++rawPrinted;
+            printf("PICASSO_NVT raw reason=confirm n=%d n2=%d b1=%02x%02x%02x%02x b2=%02x%02x%02x%02x\n",
+                   n, newerN,
+                   report[0], report[1], report[2], report[3],
+                   again[0], again[1], again[2], again[3]);
+        }
+        return 0;
+    }
+    memcpy(out, newer, sizeof(out[0]) * static_cast<size_t>(n));
+    return n != lastN || memcmp(out, last, sizeof(out[0]) * static_cast<size_t>(n)) != 0;
+}
+
 void frameLoop(Session &s) {
     native_novatek_touch_step = 5;
     bool irqArmed = false;
-    unsigned pollOnly = 0;
+    unsigned pollOnly = 0, singleRead = 0, rawLog = 1;
+    uint32_t icfg = 0;
     PE_parse_boot_argn("sheng-touch-poll", &pollOnly, sizeof pollOnly);
-    if (!pollOnly) irqArmed = armTouchIrq(s);
-    printf("PICASSO_NVT stage4 loop irq=%u\n", irqArmed ? 1u : 0u);
+    PE_parse_boot_argn("sheng-touch-single-read", &singleRead, sizeof singleRead);
+    PE_parse_boot_argn("sheng-touch-raw-log", &rawLog, sizeof rawLog);
+    if (!pollOnly) irqArmed = armTouchIrq(s, &icfg);
+    printf("PICASSO_NVT stage4 loop irq=%u icfg=%08x\n", irqArmed ? 1u : 0u, icfg);
+    {
+        uint32_t g4c = 0, g4i = 0, g5c = 0, g5i = 0, g5cfg = 0, g5st = 0;
+        if (!gSkipTlmm) {
+            const uintptr_t p4 = tlmmPin(s, TB_GPIO_RESET);
+            const uintptr_t p5 = tlmmPin(s, TB_GPIO_IRQ);
+            g4c = rd32(p4, 0); g4i = rd32(p4, TB_TLMM_IO_OFFSET);
+            g5c = rd32(p5, 0); g5i = rd32(p5, TB_TLMM_IO_OFFSET);
+            g5cfg = rd32(p5, TB_TLMM_INTR_CFG_OFFSET);
+            g5st = rd32(p5, TB_TLMM_INTR_STATUS_OFFSET);
+        }
+        uint8_t rst[6] = {0}, initRep[NVT_REPORT_LEN] = {0};
+        (void)nvt_read(&s.chip, s.chip.map->event_buf + NVT_EVENT_RESET_COMPLETE, rst, sizeof(rst));
+        (void)nvt_read_report(&s.chip, initRep);
+        printf("PICASSO_NVT loop-init single=%u g4=%08x/%08x g5=%08x/%08x icfg=%08x istat=%08x rst=%02x%02x%02x%02x raw=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+               singleRead ? 1u : 0u, g4c, g4i, g5c, g5i, g5cfg, g5st,
+               rst[0], rst[1], rst[2], rst[3],
+               initRep[0], initRep[1], initRep[2], initRep[3],
+               initRep[4], initRep[5], initRep[6], initRep[7]);
+    }
     uint32_t seen = gIrqEvents;
     unsigned printed = 0, transitions = 0;
     struct nvt_contact last[NVT_REPORT_POINTS];
@@ -608,7 +697,7 @@ void frameLoop(Session &s) {
         }
         struct nvt_contact out[NVT_REPORT_POINTS];
         int n = 0;
-        int sample = sampleContacts(&s.chip, last, lastN, out, n);
+        int sample = sampleContactsLoop(&s.chip, last, lastN, out, n, singleRead != 0, rawLog != 0);
         if (sample < 0) { fail(50, sample); return; }
         ++native_novatek_touch_valid;
         if (sample && publish(out, n)) {

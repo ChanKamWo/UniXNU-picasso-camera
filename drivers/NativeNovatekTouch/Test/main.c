@@ -142,7 +142,7 @@ static void test_board(void) {
     CHECK(tb_tlmm_intr_cfg(5) == 0x5008 && tb_tlmm_intr_status(5) == 0x500c);
     CHECK(tb_pin_cfg(TB_FUNC_QUP11, TB_DRIVE_6MA, TB_PULL_NONE, 0) == 0x84);
     CHECK(TB_PIN_CFG_RESET == 0x2b0);      // function 0, pull-up, 6 mA, output enable
-    CHECK(TB_PIN_CFG_IRQ == 0x90);         // function 0, pull-down, 6 mA, input
+    CHECK(TB_PIN_CFG_IRQ == 0xb0);         // function 0, pull-up, 6 mA, input
     CHECK(tb_gcc_page(TB_GCC_BRANCH_S1) == TB_GCC_BASE + 0x18000);
     CHECK(tb_gcc_offset(TB_GCC_BRANCH_S1) == 0x13c);
     CHECK(tb_gcc_offset(TB_GCC_VOTE_ENABLE) == 0x008);

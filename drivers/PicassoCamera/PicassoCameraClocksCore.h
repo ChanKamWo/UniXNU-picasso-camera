@@ -279,7 +279,7 @@ inline bool camcc_enable_vfe_pipe(Io &io, uint8_t vfe_idx) {
     if (vfe_idx == 1u) {
         return camcc_enable_gdsc(io, kGdscIfe1) &&
                camcc_set_rcg(io, kRcgIfe1, 6u, 1u) &&
-               camcc_set_rcg(io, kRcgIfe1Csid, 5u, 4u) &&
+               camcc_set_rcg(io, kRcgIfe1Csid, 5u, 3u) &&
                camcc_enable_cbcr(io, kCbcrIfe1Axi) &&
                camcc_enable_cbcr(io, kCbcrIfe1CphyRx) &&
                camcc_enable_cbcr(io, kCbcrIfe1Csid) &&

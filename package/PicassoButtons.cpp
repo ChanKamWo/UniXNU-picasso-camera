@@ -66,6 +66,21 @@ void worker(void *, wait_result_t) {
         __atomic_store_n(&g_pon_obs_va, observer.va + picasso_buttons::observer_offset(unsigned(pon)) / 4, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pon_wr_va, pon_writer.va, __ATOMIC_RELEASE);
     }
+    unsigned armFastboot = 0;
+    PE_parse_boot_argn("picasso-arm-fastboot", &armFastboot, sizeof(armFastboot));
+    if (armFastboot == 1) {
+        int ponRc = picasso_power_arm_bootloader();
+        int imemRc = -1;
+        Window imem;
+        if (imem.open(0x146ab000ULL, 0x1000ULL)) {
+            constexpr uint32_t kImemRestartReason = 0x65cu / 4u;
+            constexpr uint32_t kImemFastbootMode = 0x77665500u;
+            imem.va[kImemRestartReason] = kImemFastbootMode;
+            __asm__ volatile("dsb sy" ::: "memory");
+            imemRc = (imem.va[kImemRestartReason] == kImemFastbootMode) ? 0 : -2;
+        }
+        IOLog("PICASSO_BUTTONS armed-fastboot pon_rc=%d imem_rc=%d\n", ponRc, imemRc);
+    }
     auto *p=observer.va + picasso_buttons::observer_offset(unsigned(pon)) / 4;
     auto *g=observer.va + picasso_buttons::observer_offset(unsigned(up)) / 4;
     uint8_t type = 0, mode = 0, enable = 0, subtype = 0;

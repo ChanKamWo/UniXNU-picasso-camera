@@ -554,7 +554,7 @@ const char *enableVfePipeLogged(HwIo &io, uint8_t vfe_idx) {
         if (gv & 2u) io.camcc_write(kGdscIfe1, gv & ~2u);
         if (!camcc_enable_gdsc(io, kGdscIfe1)) { sub = "gdsc_ife1"; regOff = kGdscIfe1; }
         else if (!camcc_set_rcg(io, kRcgIfe1, 6u, 1u)) { sub = "rcg_ife1"; regOff = kRcgIfe1; }
-        else if (!camcc_set_rcg(io, kRcgIfe1Csid, 5u, 4u)) { sub = "rcg_ife1_csid"; regOff = kRcgIfe1Csid; }
+        else if (!camcc_set_rcg(io, kRcgIfe1Csid, 5u, 3u)) { sub = "rcg_ife1_csid"; regOff = kRcgIfe1Csid; }
         else if (!camcc_enable_cbcr(io, kCbcrIfe1Axi)) { sub = "cbcr_ife1_axi"; regOff = kCbcrIfe1Axi; }
         else if (!camcc_enable_cbcr(io, kCbcrIfe1CphyRx)) { sub = "cbcr_ife1_cphy_rx"; regOff = kCbcrIfe1CphyRx; }
         else if (!camcc_enable_cbcr(io, kCbcrIfe1Csid)) { sub = "cbcr_ife1_csid"; regOff = kCbcrIfe1Csid; }

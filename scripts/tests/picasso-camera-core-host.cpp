@@ -602,7 +602,7 @@ void test_sensors() {
     assert(sizeof(kS5k3t2PostResetRegs) / sizeof(kS5k3t2PostResetRegs[0]) == 277u);
     assert(sizeof(kOv8856Mode3280x2464Regs) / sizeof(kOv8856Mode3280x2464Regs[0]) == 188u);
     assert(sensor_link_freq_hz(kCameraRearMain) == 956800000ULL);
-    assert(sensor_link_freq_hz(kCameraFront) == 300000000ULL);
+    assert(sensor_link_freq_hz(kCameraFront) == 563200000ULL);
     assert(sensor_link_freq_hz(kCameraRearUltraWide) == 720000000ULL);
 
     MockSensorCci io;
