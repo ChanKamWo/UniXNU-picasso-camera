@@ -22,6 +22,7 @@ constexpr uint32_t kCsidRxCfg1 = 0x104u;
 constexpr uint32_t kCsidRxCaptureCtrl = 0x108u;
 constexpr uint32_t kCsidIppCfg0 = 0x200u;
 
+static inline constexpr bool csid_is_lite(uint32_t csidIdx) { return csidIdx == 2u; }
 static inline constexpr uint32_t csid_rdi_irq_status(uint32_t n) { return 0x040u + 0x10u * n; }
 static inline constexpr uint32_t csid_rdi_irq_mask(uint32_t n) { return 0x044u + 0x10u * n; }
 static inline constexpr uint32_t csid_rdi_irq_clear(uint32_t n) { return 0x048u + 0x10u * n; }
@@ -36,6 +37,49 @@ static inline constexpr uint32_t csid_rdi_pix_drop_pattern(uint32_t n) { return 
 static inline constexpr uint32_t csid_rdi_pix_drop_period(uint32_t n) { return 0x328u + 0x100u * n; }
 static inline constexpr uint32_t csid_rdi_line_drop_pattern(uint32_t n) { return 0x32cu + 0x100u * n; }
 static inline constexpr uint32_t csid_rdi_line_drop_period(uint32_t n) { return 0x330u + 0x100u * n; }
+
+static inline constexpr uint32_t csid_rdi_irq_status(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x030u : 0x040u) + 0x10u * n;
+}
+static inline constexpr uint32_t csid_rdi_irq_mask(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x034u : 0x044u) + 0x10u * n;
+}
+static inline constexpr uint32_t csid_rdi_irq_clear(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x038u : 0x048u) + 0x10u * n;
+}
+static inline constexpr uint32_t csid_rdi_cfg0(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x200u : 0x300u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_cfg1(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x204u : 0x304u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_ctrl(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x208u : 0x308u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_frm_drop_pattern(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x20cu : 0x30cu) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_frm_drop_period(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x210u : 0x310u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_irq_sub_pattern(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x214u : 0x314u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_irq_sub_period(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x218u : 0x318u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_pix_drop_pattern(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x224u : 0x324u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_pix_drop_period(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x228u : 0x328u) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_line_drop_pattern(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x22cu : 0x32cu) + 0x100u * n;
+}
+static inline constexpr uint32_t csid_rdi_line_drop_period(uint32_t csidIdx, uint32_t n) {
+    return (csid_is_lite(csidIdx) ? 0x230u : 0x330u) + 0x100u * n;
+}
 
 constexpr uint32_t kCsidRxCfg0PhyTypeCphy = 1u << 24;
 constexpr uint32_t kCsidCsi2RstDone = 1u << 27;
@@ -121,16 +165,16 @@ static inline uint32_t csid_lane_assign_for_count(uint8_t lanesOrTrios) {
 template <class Io>
 static inline bool csid_reset(Io &io, uint32_t csidIdx) {
     io.csid_write(csidIdx, kCsidCsi2IrqMask, 0u);
-    io.csid_write(csidIdx, kCsidIppIrqMask, 0u);
-    for (uint32_t n = 0; n < 3u; ++n) io.csid_write(csidIdx, csid_rdi_irq_mask(n), 0u);
+    if (!csid_is_lite(csidIdx)) io.csid_write(csidIdx, kCsidIppIrqMask, 0u);
+    for (uint32_t n = 0; n < 3u; ++n) io.csid_write(csidIdx, csid_rdi_irq_mask(csidIdx, n), 0u);
     io.csid_write(csidIdx, kCsidTopIrqClear, 1u);
     io.csid_write(csidIdx, kCsidCsi2IrqClear, 0x0fffffffu);
-    io.csid_write(csidIdx, kCsidIppIrqClear, 0x7fffu);
-    for (uint32_t n = 0; n < 3u; ++n) io.csid_write(csidIdx, csid_rdi_irq_clear(n), 0x7fffu);
+    if (!csid_is_lite(csidIdx)) io.csid_write(csidIdx, kCsidIppIrqClear, 0x7fffu);
+    for (uint32_t n = 0; n < 3u; ++n) io.csid_write(csidIdx, csid_rdi_irq_clear(csidIdx, n), 0x7fffu);
     io.csid_write(csidIdx, kCsidIrqCmd, 1u);
     io.csid_write(csidIdx, kCsidRxCfg1, 0x80u);
-    io.csid_write(csidIdx, kCsidIppCfg0, 1u);
-    for (uint32_t n = 0; n < 3u; ++n) io.csid_write(csidIdx, csid_rdi_cfg0(n), 2u);
+    if (!csid_is_lite(csidIdx)) io.csid_write(csidIdx, kCsidIppCfg0, 1u);
+    for (uint32_t n = 0; n < 3u; ++n) io.csid_write(csidIdx, csid_rdi_cfg0(csidIdx, n), 2u);
     io.csid_write(csidIdx, kCsidRstStrobes, 0x1eu);
     bool hw = csid_poll(io, csidIdx, kCsidTopIrqStatus, 1u, 1u, 1000u);
     io.csid_write(csidIdx, kCsidRstStrobes, 1u);
@@ -151,35 +195,35 @@ static inline int csid_configure_rdi0(Io &io, uint32_t csidIdx, uint32_t phyIdx,
     io.csid_write(csidIdx, kCsidCsi2IrqMask, kCsidCsi2RstDone | kCsidCsi2Errors);
 
     const uint32_t rdiCfg0 = (vc << 22) | ((dt & 0x3fu) << 16) | (kCsidDecodePayload << 12) | (1u << 2) | 3u;
-    io.csid_write(csidIdx, csid_rdi_cfg0(0u), rdiCfg0);
-    io.csid_write(csidIdx, csid_rdi_cfg1(0u), kCsidTimestampStbPostIrq);
-    io.csid_write(csidIdx, csid_rdi_frm_drop_period(0u), 1u);
-    io.csid_write(csidIdx, csid_rdi_frm_drop_pattern(0u), 0u);
-    io.csid_write(csidIdx, csid_rdi_irq_sub_period(0u), 1u);
-    io.csid_write(csidIdx, csid_rdi_irq_sub_pattern(0u), 0u);
-    io.csid_write(csidIdx, csid_rdi_pix_drop_pattern(0u), 0u);
-    io.csid_write(csidIdx, csid_rdi_pix_drop_period(0u), 1u);
-    io.csid_write(csidIdx, csid_rdi_line_drop_pattern(0u), 0u);
-    io.csid_write(csidIdx, csid_rdi_line_drop_period(0u), 1u);
-    io.csid_write(csidIdx, csid_rdi_ctrl(0u), 0u);
-    io.csid_write(csidIdx, csid_rdi_cfg0(0u), rdiCfg0 | (1u << 31));
+    io.csid_write(csidIdx, csid_rdi_cfg0(csidIdx, 0u), rdiCfg0);
+    io.csid_write(csidIdx, csid_rdi_cfg1(csidIdx, 0u), kCsidTimestampStbPostIrq);
+    io.csid_write(csidIdx, csid_rdi_frm_drop_period(csidIdx, 0u), 1u);
+    io.csid_write(csidIdx, csid_rdi_frm_drop_pattern(csidIdx, 0u), 0u);
+    io.csid_write(csidIdx, csid_rdi_irq_sub_period(csidIdx, 0u), 1u);
+    io.csid_write(csidIdx, csid_rdi_irq_sub_pattern(csidIdx, 0u), 0u);
+    io.csid_write(csidIdx, csid_rdi_pix_drop_pattern(csidIdx, 0u), 0u);
+    io.csid_write(csidIdx, csid_rdi_pix_drop_period(csidIdx, 0u), 1u);
+    io.csid_write(csidIdx, csid_rdi_line_drop_pattern(csidIdx, 0u), 0u);
+    io.csid_write(csidIdx, csid_rdi_line_drop_period(csidIdx, 0u), 1u);
+    io.csid_write(csidIdx, csid_rdi_ctrl(csidIdx, 0u), 0u);
+    io.csid_write(csidIdx, csid_rdi_cfg0(csidIdx, 0u), rdiCfg0 | (1u << 31));
     io.csid_write(csidIdx, kCsidRxCaptureCtrl, 0u);
     return 0;
 }
 
 template <class Io>
 static inline void csid_start_rdi0(Io &io, uint32_t csidIdx) {
-    io.csid_write(csidIdx, csid_rdi_ctrl(0u), kCsidResumeAtFrameBoundary);
-    io.csid_write(csidIdx, csid_rdi_irq_mask(0u),
+    io.csid_write(csidIdx, csid_rdi_ctrl(csidIdx, 0u), kCsidResumeAtFrameBoundary);
+    io.csid_write(csidIdx, csid_rdi_irq_mask(csidIdx, 0u),
                   kCsidRdiRstDone | kCsidRdiOverflow | kCsidRdiEof | kCsidRdiSof);
 }
 
 template <class Io>
 static inline void csid_stop_rdi0(Io &io, uint32_t csidIdx) {
-    io.csid_write(csidIdx, csid_rdi_irq_mask(0u), 0u);
-    io.csid_write(csidIdx, csid_rdi_ctrl(0u), kCsidHaltImmediately);
-    const uint32_t cfg = io.csid_read(csidIdx, csid_rdi_cfg0(0u));
-    io.csid_write(csidIdx, csid_rdi_cfg0(0u), cfg & ~(1u << 31));
+    io.csid_write(csidIdx, csid_rdi_irq_mask(csidIdx, 0u), 0u);
+    io.csid_write(csidIdx, csid_rdi_ctrl(csidIdx, 0u), kCsidHaltImmediately);
+    const uint32_t cfg = io.csid_read(csidIdx, csid_rdi_cfg0(csidIdx, 0u));
+    io.csid_write(csidIdx, csid_rdi_cfg0(csidIdx, 0u), cfg & ~(1u << 31));
     io.csid_write(csidIdx, kCsidCsi2IrqMask, 0u);
     io.csid_write(csidIdx, kCsidRxCfg0, 0u);
 }
@@ -188,9 +232,9 @@ template <class Io>
 static inline void csid_ack_irq(Io &io, uint32_t csidIdx, uint32_t *csi2Out, uint32_t *rdiOut) {
     const uint32_t top = io.csid_read(csidIdx, kCsidTopIrqStatus);
     const uint32_t csi2 = io.csid_read(csidIdx, kCsidCsi2IrqStatus);
-    const uint32_t rdi = io.csid_read(csidIdx, csid_rdi_irq_status(0u));
+    const uint32_t rdi = io.csid_read(csidIdx, csid_rdi_irq_status(csidIdx, 0u));
     if (csi2) io.csid_write(csidIdx, kCsidCsi2IrqClear, csi2);
-    if (rdi) io.csid_write(csidIdx, csid_rdi_irq_clear(0u), rdi);
+    if (rdi) io.csid_write(csidIdx, csid_rdi_irq_clear(csidIdx, 0u), rdi);
     if (top) io.csid_write(csidIdx, kCsidTopIrqClear, top);
     io.csid_write(csidIdx, kCsidIrqCmd, 1u);
     if (csi2Out) *csi2Out = csi2;

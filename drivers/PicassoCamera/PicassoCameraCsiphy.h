@@ -178,7 +178,7 @@ static inline int csiphy_configure(Io &io, uint32_t phyIdx, bool isCphy, uint8_t
     io.csiphy_write(phyIdx, kCsiphyCommonCtrl5, ctrl5);
     io.csiphy_write(phyIdx, kCsiphyCommonCtrl6, kCsiphyCommonCtrl6ShowRevId);
     io.csiphy_write(phyIdx, kCsiphyCommonCtrl7, ctrl7);
-    io.csiphy_write(phyIdx, kCsiphyCommonCtrl0, 0x02u);
+    io.csiphy_write(phyIdx, kCsiphyCommonCtrl0, 0x00u);
 
     const uint8_t settle = csiphy_settle_cnt_calc(linkFreqHz, timerClkHz);
     const CsiphyRegEntry *table = isCphy ? kCsiphySm7250Cphy : kCsiphySm7250Dphy;
@@ -187,6 +187,7 @@ static inline int csiphy_configure(Io &io, uint32_t phyIdx, bool isCphy, uint8_t
         : uint32_t(sizeof(kCsiphySm7250Dphy) / sizeof(kCsiphySm7250Dphy[0]));
 
     for (uint32_t i = 0; i < count; ++i) {
+        if (table[i].kind == kCsiphyDnp) continue;
         uint8_t v = table[i].val;
         if (table[i].kind == kCsiphySettleLo) v = settle;
         else if (table[i].kind == kCsiphySettleHi) v = 0u;

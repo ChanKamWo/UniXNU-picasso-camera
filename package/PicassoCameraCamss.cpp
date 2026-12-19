@@ -1064,6 +1064,7 @@ void probeAllSensorsWorker(void *arg, wait_result_t) {
             const uint32_t rdi = gC.diagRdiIrq;
             const uint32_t vfe0 = gC.diagVfeSt0;
             const uint32_t bus1 = gC.diagBus1;
+            const uint32_t phy0 = gC.csiphy[spec.csiphy_idx].va ? rd32(gC.csiphy[spec.csiphy_idx], kCsiphyIrqStatus0) : 0u;
             const uint32_t wm0St = gC.vfe[spec.vfe_idx].va ? rd32(gC.vfe[spec.vfe_idx], kWm0Status0) : 0u;
             uint32_t fsr = 0u;
             uint64_t far = 0u;
@@ -1075,8 +1076,8 @@ void probeAllSensorsWorker(void *arg, wait_result_t) {
             }
             IOLockUnlock(gC.lock);
 
-            IOLog("PICASSO_CAMSS selftest summary sid=%u cap=%u irq=%u err=%u csi2=%x rdi=%x vfe0=%x bus1=%x wm0=%x smmu_fsr=%x smmu_far=%llx\n",
-                  sid, cap, irq, errs, csi2, rdi, vfe0, bus1, wm0St, fsr,
+            IOLog("PICASSO_CAMSS selftest summary sid=%u cap=%u irq=%u err=%u phy0=%x csi2=%x rdi=%x vfe0=%x bus1=%x wm0=%x smmu_fsr=%x smmu_far=%llx\n",
+                  sid, cap, irq, errs, phy0, csi2, rdi, vfe0, bus1, wm0St, fsr,
                   static_cast<unsigned long long>(far));
 
             if (ringDesc) ringDesc->release();
