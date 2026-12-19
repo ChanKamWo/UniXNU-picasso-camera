@@ -1229,106 +1229,81 @@ static void trace_hook_once(uint32_t bit, const char *tag) {
     }
 }
 
-static CFDictionaryRef picasso_make_sw_ci_opts(CFDictionaryRef inOpts) {
-    CFMutableDictionaryRef m = inOpts
-        ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, inOpts)
-        : CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
-                                      &kCFTypeDictionaryKeyCallBacks,
-                                      &kCFTypeDictionaryValueCallBacks);
-    if (!m) return NULL;
-    CFDictionarySetValue(m, CFSTR("software_renderer"), kCFBooleanTrue);
-    if (gCiSwKey && *gCiSwKey) {
-        CFDictionarySetValue(m, *gCiSwKey, kCFBooleanTrue);
+static void trace_ci_opts_once(uint32_t bit, const char *tag, CFDictionaryRef opts) {
+    if (!gHookTraceOpen || bit >= 32u || (gHookHitMask & (1u << bit))) return;
+    gHookHitMask |= (1u << bit);
+    uint32_t cnt = opts ? (uint32_t)CFDictionaryGetCount(opts) : 0u;
+    trace_tag(&gHookTraceCam, 20u, bit, cnt, 0, tag);
+    if (opts && cnt > 0u) {
+        const CFIndex n = (cnt > 4u) ? 4 : (CFIndex)cnt;
+        const void *keys[4] = {0, 0, 0, 0};
+        CFDictionaryGetKeysAndValues(opts, keys, NULL);
+        for (CFIndex i = 0; i < n; ++i) {
+            if (keys[i] && CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
+                trace_cfkey(&gHookTraceCam, 20u, bit, (uint32_t)(i + 1), 0, (CFStringRef)keys[i]);
+            }
+        }
     }
-    return m;
 }
 
 static void *picasso_ci_cls_with_opts(void *cls, void *cmd, CFDictionaryRef opts) {
-    trace_hook_once(0u, "CI_CLS_OPTS");
-    CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
-    void *res = gCiOrigClsWithOpts ? gCiOrigClsWithOpts(cls, cmd, sw ? sw : opts) : NULL;
-    if (sw) CFRelease(sw);
-    trace_hook_once(10u, "CI_CLS_OK");
-    return res;
+    (void)cls;
+    (void)cmd;
+    trace_ci_opts_once(0u, "CI_CLS_OPTS", opts);
+    return NULL;
 }
 
 static void *picasso_ci_cls_noarg(void *cls, void *cmd) {
+    (void)cls;
+    (void)cmd;
     trace_hook_once(1u, "CI_CLS_NOARG");
-    if (gCiOrigClsWithOpts && gSelCiCtxWithOpts) {
-        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
-        void *res = gCiOrigClsWithOpts(cls, gSelCiCtxWithOpts, sw);
-        if (sw) CFRelease(sw);
-        return res;
-    }
-    return gCiOrigClsNoArg ? gCiOrigClsNoArg(cls, cmd) : NULL;
+    return NULL;
 }
 
 static void *picasso_ci_inst_init_with_opts(void *self, void *cmd, CFDictionaryRef opts) {
-    trace_hook_once(2u, "CI_INIT_OPTS");
-    CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
-    void *res = gCiOrigInstInitWithOpts ? gCiOrigInstInitWithOpts(self, cmd, sw ? sw : opts) : NULL;
-    if (sw) CFRelease(sw);
-    trace_hook_once(11u, "CI_INIT_OK");
-    return res;
+    (void)self;
+    (void)cmd;
+    trace_ci_opts_once(2u, "CI_INIT_OPTS", opts);
+    return NULL;
 }
 
 static void *picasso_ci_cls_eagl_opts(void *cls, void *cmd, void *eaglCtx, CFDictionaryRef opts) {
+    (void)cls;
+    (void)cmd;
     (void)eaglCtx;
-    trace_hook_once(3u, "CI_CLS_EAGL_O");
-    if (gCiOrigClsWithOpts && gSelCiCtxWithOpts) {
-        CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
-        void *res = gCiOrigClsWithOpts(cls, gSelCiCtxWithOpts, sw ? sw : opts);
-        if (sw) CFRelease(sw);
-        return res;
-    }
-    return gCiOrigClsEaglOpts ? gCiOrigClsEaglOpts(cls, cmd, eaglCtx, opts) : NULL;
+    trace_ci_opts_once(3u, "CI_CLS_EAGL_O", opts);
+    return NULL;
 }
 
 static void *picasso_ci_inst_init(void *self, void *cmd) {
+    (void)self;
+    (void)cmd;
     trace_hook_once(4u, "CI_INIT");
-    if (gCiOrigInstInitWithOpts && gSelCiInitWithOpts) {
-        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
-        void *res = gCiOrigInstInitWithOpts(self, gSelCiInitWithOpts, sw);
-        if (sw) CFRelease(sw);
-        return res;
-    }
-    return gCiOrigInstInit ? gCiOrigInstInit(self, cmd) : NULL;
+    return NULL;
 }
 
 static void *picasso_ci_cls_eagl(void *cls, void *cmd, void *eaglCtx) {
+    (void)cls;
+    (void)cmd;
     (void)eaglCtx;
     trace_hook_once(5u, "CI_CLS_EAGL");
-    if (gCiOrigClsWithOpts && gSelCiCtxWithOpts) {
-        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
-        void *res = gCiOrigClsWithOpts(cls, gSelCiCtxWithOpts, sw);
-        if (sw) CFRelease(sw);
-        return res;
-    }
-    return gCiOrigClsEagl ? gCiOrigClsEagl(cls, cmd, eaglCtx) : NULL;
+    return NULL;
 }
 
 static void *picasso_ci_inst_eagl(void *self, void *cmd, void *eaglCtx) {
+    (void)self;
+    (void)cmd;
     (void)eaglCtx;
     trace_hook_once(6u, "CI_INST_EAGL");
-    if (gCiOrigInstInitWithOpts && gSelCiInitWithOpts) {
-        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
-        void *res = gCiOrigInstInitWithOpts(self, gSelCiInitWithOpts, sw);
-        if (sw) CFRelease(sw);
-        return res;
-    }
-    return gCiOrigInstEagl ? gCiOrigInstEagl(self, cmd, eaglCtx) : NULL;
+    return NULL;
 }
 
 static void *picasso_ci_inst_eagl_opts(void *self, void *cmd, void *eaglCtx, CFDictionaryRef opts) {
+    (void)self;
+    (void)cmd;
     (void)eaglCtx;
-    trace_hook_once(7u, "CI_INST_EAGL_O");
-    if (gCiOrigInstInitWithOpts && gSelCiInitWithOpts) {
-        CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
-        void *res = gCiOrigInstInitWithOpts(self, gSelCiInitWithOpts, sw ? sw : opts);
-        if (sw) CFRelease(sw);
-        return res;
-    }
-    return gCiOrigInstEaglOpts ? gCiOrigInstEaglOpts(self, cmd, eaglCtx, opts) : NULL;
+    trace_ci_opts_once(7u, "CI_INST_EAGL_O", opts);
+    return NULL;
 }
 
 static void *picasso_eagl_init_api(void *self, void *cmd, uintptr_t api) {
