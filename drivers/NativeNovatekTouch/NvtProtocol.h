@@ -88,6 +88,7 @@ struct nvt_chip {
     const struct nvt_map *map;
     uint8_t id[6];
     unsigned hw_crc;                     // 2 for NT36672C: the boot ROM checks a 3-byte CRC bank (TODO semantics)
+    unsigned skip_fw_crc;                // 1: clear reset-complete without sending 0xAE enable-FW-CRC command
     unsigned reset_retries;              // reset-state polls before giving up (0 = the vendor's 10); one every 10 ms
     // Download diagnostics, one stage per line of the boot log.
     unsigned dl_attempt, dl_stage;       // 1 reset, 2 CRC setup, 3 partition write, 4 CRC enable, 5 boot ready, 6 state

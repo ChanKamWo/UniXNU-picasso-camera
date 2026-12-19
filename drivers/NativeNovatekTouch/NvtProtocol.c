@@ -365,7 +365,11 @@ int nvt_download_firmware(struct nvt_chip *c, const struct nvt_fw *fw) {
         NVT_STAGE(2, set_bld_crc(c, fw));
         NVT_STAGE(3, write_firmware(c, fw));
         NVT_STAGE(4, enable_bld_crc(c));
-        NVT_STAGE(5, fw_crc_enable(c));
+        if (c->skip_fw_crc) {
+            NVT_STAGE(5, nvt_write_byte(c, c->map->event_buf + NVT_EVENT_RESET_COMPLETE, 0));
+        } else {
+            NVT_STAGE(5, fw_crc_enable(c));
+        }
         NVT_STAGE(5, nvt_write_byte(c, c->map->boot_rdy, 1));
         delay(c, 10);
         NVT_STAGE(6, check_reset_state(c));

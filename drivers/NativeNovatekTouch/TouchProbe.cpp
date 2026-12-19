@@ -61,6 +61,8 @@ volatile uint32_t native_novatek_touch_nonzero, native_novatek_touch_rejects, na
 // Firmware is supplied by the integrator (weak symbols or the setter below); no vendor blob is stored in this tree.
 extern const uint8_t native_novatek_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_novatek_touch_firmware_size __attribute__((weak_import));
+extern const uint8_t native_novatek_touch_firmware_alt[] __attribute__((weak_import));
+extern const uint32_t native_novatek_touch_firmware_alt_size __attribute__((weak_import));
 }
 
 namespace {
@@ -513,6 +515,14 @@ bool armTouchIrq(Session &s, uint32_t *outCfg) {
 
 const uint8_t *probeFirmware(size_t &size) {
     if (gFirmware && gFirmwareSize) { size = gFirmwareSize; return gFirmware; }
+    unsigned fwSel = 0;
+    PE_parse_boot_argn("sheng-touch-fw", &fwSel, sizeof fwSel);
+    if (fwSel == 1 && &native_novatek_touch_firmware_alt && &native_novatek_touch_firmware_alt_size &&
+        native_novatek_touch_firmware_alt_size) {
+        size = native_novatek_touch_firmware_alt_size;
+        printf("PICASSO_NVT fw-select alt=1 size=%u\n", static_cast<unsigned>(size));
+        return native_novatek_touch_firmware_alt;
+    }
     if (&native_novatek_touch_firmware && &native_novatek_touch_firmware_size &&
         native_novatek_touch_firmware_size) {
         size = native_novatek_touch_firmware_size;
@@ -761,6 +771,23 @@ void frameLoop(Session &s, const struct nvt_fw &fw, bool legacy) {
                        stuckRep[4], stuckRep[5], stuckRep[6], stuckRep[7],
                        stuckRep[8], stuckRep[9], stuckRep[10], stuckRep[11],
                        stuckRep[12], stuckRep[13], stuckRep[14], stuckRep[15]);
+                uint8_t evt[64] = {0};
+                if (!nvt_read(&s.chip, s.chip.map->event_buf + 0x40u, evt, sizeof(evt))) {
+                    for (unsigned row = 0; row < 4; ++row) {
+                        const uint8_t *e = evt + row * 16;
+                        printf("PICASSO_NVT evt+%02x=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                               0x40u + row * 16u,
+                               e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+                               e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
+                    }
+                }
+                uint8_t rBld = 0, rDma = 0, rEn = 0, rFast = 0;
+                (void)nvt_read(&s.chip, s.chip.map->bld_ilm_dlm_crc, &rBld, 1);
+                (void)nvt_read(&s.chip, s.chip.map->dma_crc_flag, &rDma, 1);
+                (void)nvt_read(&s.chip, s.chip.map->bld_crc_en, &rEn, 1);
+                (void)nvt_read(&s.chip, s.chip.map->spi_rd_fast, &rFast, 1);
+                printf("PICASSO_NVT regs bld_crc=%02x dma_crc=%02x crc_en=%02x rd_fast=%02x\n",
+                       rBld, rDma, rEn, rFast);
                 wdtStuckLogged = true;
             }
         } else {
@@ -819,6 +846,15 @@ bool runStage4(Session &s, unsigned stage) {
            static_cast<unsigned>(fwSize), static_cast<unsigned>(fw.source_offset),
            static_cast<unsigned>(fw.size), static_cast<unsigned>(fw.write_size), fw.fw_ver, fw.fw_ver_bar,
            fw.count, fw.part[0].size, fw.part[0].bin_addr, fw.part[1].size, fw.part[1].bin_addr);
+    unsigned delayMs = 0, noFwCrc = 0;
+    PE_parse_boot_argn("sheng-touch-delay-ms", &delayMs, sizeof delayMs);
+    if (delayMs > 180000u) delayMs = 180000u;
+    if (delayMs) {
+        printf("PICASSO_NVT delay-ms=%u\n", delayMs);
+        IOSleep(delayMs);
+    }
+    PE_parse_boot_argn("sheng-touch-nofwcrc", &noFwCrc, sizeof noFwCrc);
+    s.chip.skip_fw_crc = noFwCrc ? 1u : 0u;
     rc = nvt_download_firmware(&s.chip, &fw);
     if (rc) {
         printf("PICASSO_NVT download failed rc=%d try=%u stage=%u state=%02x crc=%02x sram=%u/%u/%u "

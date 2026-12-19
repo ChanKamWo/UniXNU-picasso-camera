@@ -119,6 +119,19 @@ def emit_firmware(data, out_c):
     if not data:
         lines.append('    0, /* No firmware supplied; stage 4 cannot run. */')
     lines += ['};', f'const uint32_t native_novatek_touch_firmware_size = {len(data)}u;', '']
+    alt_data = b''
+    for base in (ROOT, Path(__file__).resolve().parents[1]):
+        cand = base / 'firmware/touch/novatek_nt36672c_g7a_fw01_alt.bin'
+        if cand.is_file():
+            alt_data = cand.read_bytes()
+            break
+    lines.append('const uint8_t native_novatek_touch_firmware_alt[] = {')
+    for start in range(0, len(alt_data), 16):
+        chunk = alt_data[start:start + 16]
+        lines.append('    ' + ','.join(f'0x{b:02x}' for b in chunk) + ',')
+    if not alt_data:
+        lines.append('    0, /* No alternate firmware staged. */')
+    lines += ['};', f'const uint32_t native_novatek_touch_firmware_alt_size = {len(alt_data)}u;', '']
     out_c.write_text('\n'.join(lines))
     return len(data)
 
