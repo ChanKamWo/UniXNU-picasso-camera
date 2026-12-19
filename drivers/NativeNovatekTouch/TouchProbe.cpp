@@ -358,7 +358,10 @@ bool enableClocks(Session &s) {
         if (irqPull > TB_PULL_UP) irqPull = TB_PULL_UP;
         pinConfig(s, TB_GPIO_RESET, TB_PIN_CFG_RESET);
         pinConfig(s, TB_GPIO_IRQ, tb_pin_cfg(TB_FUNC_GPIO, TB_DRIVE_6MA, irqPull, 0));
-        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, 1);
+        unsigned rstVal = TB_TLMM_IO_OUT;
+        PE_parse_boot_argn("sheng-touch-rst-val", &rstVal, sizeof rstVal);
+        if (rstVal != 0 && rstVal != TB_TLMM_IO_OUT) rstVal = TB_TLMM_IO_OUT;
+        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, rstVal);
         s.info[9] = rd32(tlmmPin(s, TB_GPIO_SPI_CLK), 0);
         s.info[10] = rd32(tlmmPin(s, TB_GPIO_SPI_MISO), 0);
         s.info[11] = rd32(tlmmPin(s, TB_GPIO_SPI_MOSI), 0);
@@ -375,9 +378,12 @@ bool openBus(Session &s, unsigned hz) {
     // Reset pulse: low, TB_RESET_LOW_US, high, TB_RESET_SETTLE_MS.
     // Without TLMM the reset line cannot be pulsed; the panel keeps whatever the bootloader left (released).
     if (!gSkipTlmm) {
-        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, 0);
+        unsigned rstVal = TB_TLMM_IO_OUT;
+        PE_parse_boot_argn("sheng-touch-rst-val", &rstVal, sizeof rstVal);
+        if (rstVal != 0 && rstVal != TB_TLMM_IO_OUT) rstVal = TB_TLMM_IO_OUT;
+        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, rstVal ^ TB_TLMM_IO_OUT);
         IODelay(TB_RESET_LOW_US);
-        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, 1);
+        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, rstVal);
         IOSleep(TB_RESET_SETTLE_MS);
     }
     marker(0x41);
@@ -606,19 +612,24 @@ static uint32_t packRaw32(const uint8_t *b) {
 
 // Loop wrapper keeping parseReport/sameFingerSet/sampleContacts untouched for check-picasso-novatek.py extraction.
 int sampleContactsLoop(struct nvt_chip *chip, const struct nvt_contact *last, int lastN,
-    struct nvt_contact *out, int &n, bool singleRead, bool rawLog) {
+    struct nvt_contact *out, int &n, bool singleRead, bool rawLog, bool *outWdt) {
     static unsigned rawPrinted;
     uint8_t report[NVT_REPORT_LEN];
+    if (outWdt) *outWdt = false;
     if (nvt_read_report(chip, report)) return NVT_ERR_BUS;
     bool anyNz = false;
+    bool wdt = true;
     for (unsigned i = 0; i < NVT_REPORT_POINTS * 6; ++i) {
-        if (report[i]) { anyNz = true; break; }
+        if (report[i]) anyNz = true;
+        if (i < 6 && report[i] != 0xfd && report[i] != 0xfe) wdt = false;
     }
+    if (outWdt) *outWdt = wdt;
     if (anyNz) {
         ++native_novatek_touch_nonzero;
         native_novatek_touch_raw0 = packRaw32(report);
         native_novatek_touch_raw1 = packRaw32(report + 4);
     }
+    if (wdt) return 0;
     if (!parseReport(report, out, n)) {
         ++native_novatek_touch_rejects;
         if (rawLog && rawPrinted < 16) {
@@ -651,7 +662,7 @@ int sampleContactsLoop(struct nvt_chip *chip, const struct nvt_contact *last, in
     return n != lastN || memcmp(out, last, sizeof(out[0]) * static_cast<size_t>(n)) != 0;
 }
 
-void frameLoop(Session &s) {
+void frameLoop(Session &s, const struct nvt_fw &fw, bool legacy) {
     native_novatek_touch_step = 5;
     bool irqArmed = false;
     unsigned pollOnly = 0, singleRead = 0, rawLog = 1;
@@ -682,6 +693,8 @@ void frameLoop(Session &s) {
     }
     uint32_t seen = gIrqEvents;
     unsigned printed = 0, transitions = 0;
+    unsigned wdtStreak = 0, recoveries = 0;
+    bool wdtStuckLogged = false;
     struct nvt_contact last[NVT_REPORT_POINTS];
     int lastN = 0;
     for (;;) {
@@ -697,9 +710,62 @@ void frameLoop(Session &s) {
         }
         struct nvt_contact out[NVT_REPORT_POINTS];
         int n = 0;
-        int sample = sampleContactsLoop(&s.chip, last, lastN, out, n, singleRead != 0, rawLog != 0);
+        bool wdt = false;
+        int sample = sampleContactsLoop(&s.chip, last, lastN, out, n, singleRead != 0, rawLog != 0, &wdt);
         if (sample < 0) { fail(50, sample); return; }
         ++native_novatek_touch_valid;
+        if (wdt) {
+            ++wdtStreak;
+            if (wdtStreak == 15 && recoveries < 3) {
+                uint8_t rst[6] = {0};
+                uint32_t g4c = 0, g4i = 0, g5c = 0, g5i = 0;
+                (void)nvt_read(&s.chip, s.chip.map->event_buf + NVT_EVENT_RESET_COMPLETE, rst, sizeof(rst));
+                if (!gSkipTlmm) {
+                    const uintptr_t p4 = tlmmPin(s, TB_GPIO_RESET);
+                    const uintptr_t p5 = tlmmPin(s, TB_GPIO_IRQ);
+                    g4c = rd32(p4, 0); g4i = rd32(p4, TB_TLMM_IO_OFFSET);
+                    g5c = rd32(p5, 0); g5i = rd32(p5, TB_TLMM_IO_OFFSET);
+                }
+                ++recoveries;
+                printf("PICASSO_NVT wdt-recovery attempt=%u rst=%02x%02x%02x%02x raw=%08x/%08x g4=%08x/%08x g5=%08x/%08x\n",
+                       recoveries, rst[0], rst[1], rst[2], rst[3],
+                       native_novatek_touch_raw0, native_novatek_touch_raw1, g4c, g4i, g5c, g5i);
+                if (irqArmed && gIrqPin) {
+                    gIrqPin[TB_TLMM_INTR_CFG_OFFSET / 4] = icfg & ~TB_TLMM_INTR_ENABLE;
+                    gIrqPin[TB_TLMM_INTR_STATUS_OFFSET / 4] = 0;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                struct nvt_fw_info rinfo;
+                memset(&rinfo, 0, sizeof(rinfo));
+                int rrc = nvt_download_firmware(&s.chip, &fw);
+                if (!rrc) rrc = nvt_start_scanning(&s.chip, &rinfo, legacy);
+                printf("PICASSO_NVT wdt-recovery done rc=%d ver=%u %ux%u\n",
+                       rrc, rinfo.fw_ver, rinfo.x_num, rinfo.y_num);
+                if (irqArmed && gIrqPin) {
+                    gIrqPin[TB_TLMM_INTR_STATUS_OFFSET / 4] = 0;
+                    gIrqPin[TB_TLMM_INTR_CFG_OFFSET / 4] = icfg;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                wdtStreak = 0;
+                lastN = 0;
+                seen = gIrqEvents;
+                continue;
+            }
+            if (wdtStreak == 50 && !wdtStuckLogged) {
+                uint8_t rst[6] = {0}, stuckRep[NVT_REPORT_LEN] = {0};
+                (void)nvt_read(&s.chip, s.chip.map->event_buf + NVT_EVENT_RESET_COMPLETE, rst, sizeof(rst));
+                (void)nvt_read_report(&s.chip, stuckRep);
+                printf("PICASSO_NVT wdt-stuck rst=%02x%02x%02x%02x b=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                       rst[0], rst[1], rst[2], rst[3],
+                       stuckRep[0], stuckRep[1], stuckRep[2], stuckRep[3],
+                       stuckRep[4], stuckRep[5], stuckRep[6], stuckRep[7],
+                       stuckRep[8], stuckRep[9], stuckRep[10], stuckRep[11],
+                       stuckRep[12], stuckRep[13], stuckRep[14], stuckRep[15]);
+                wdtStuckLogged = true;
+            }
+        } else {
+            wdtStreak = 0;
+        }
         if (sample && publish(out, n)) {
             const bool changed = !sameFingerSet(out, n, last, lastN);
             memcpy(last, out, sizeof(out[0]) * static_cast<size_t>(n));
@@ -773,13 +839,19 @@ bool runStage4(Session &s, unsigned stage) {
     rc = nvt_start_scanning(&s.chip, &info, legacy != 0);
     printf("PICASSO_NVT fwinfo rc=%d ver=%u %ux%u max=%ux%u\n", rc, info.fw_ver, info.x_num, info.y_num,
            info.abs_x_max, info.abs_y_max);
-    // Did the image actually land in SRAM, and what does the boot ROM's CRC bank say about it?
-    (void)nvt_read_bld_crc(&s.chip, &fw);
-    (void)nvt_verify_sram(&s.chip, &fw);
-    printf("PICASSO_NVT sram ok=%u/%u/%u rst=%02x crc=%02x g=%08x/%08x r=%08x/%08x b=%08x/%08x\n",
-           s.chip.sram_ok[0], s.chip.sram_ok[1], s.chip.sram_ok[2], s.chip.dl_reset_state[1], s.chip.crc_flags,
-           s.chip.crc_golden[0], s.chip.crc_golden[1], s.chip.crc_result[0], s.chip.crc_result[1],
-           s.chip.crc_bin[0], s.chip.crc_bin[1]);
+    // Skip post-success SRAM readback while firmware is running REK unless explicitly requested.
+    unsigned verifySram = 0;
+    PE_parse_boot_argn("sheng-touch-verify-sram", &verifySram, sizeof verifySram);
+    if (verifySram) {
+        (void)nvt_read_bld_crc(&s.chip, &fw);
+        (void)nvt_verify_sram(&s.chip, &fw);
+        printf("PICASSO_NVT sram ok=%u/%u/%u rst=%02x crc=%02x g=%08x/%08x r=%08x/%08x b=%08x/%08x\n",
+               s.chip.sram_ok[0], s.chip.sram_ok[1], s.chip.sram_ok[2], s.chip.dl_reset_state[1], s.chip.crc_flags,
+               s.chip.crc_golden[0], s.chip.crc_golden[1], s.chip.crc_result[0], s.chip.crc_result[1],
+               s.chip.crc_bin[0], s.chip.crc_bin[1]);
+    } else {
+        printf("PICASSO_NVT sram skipped-after-boot rst=%02x\n", s.chip.dl_reset_state[0]);
+    }
     if (rc || info.defaulted) {
         printf("PICASSO_NVT fwinfo raw=%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
                s.chip.fwinfo_raw[0], s.chip.fwinfo_raw[1], s.chip.fwinfo_raw[2], s.chip.fwinfo_raw[3],
@@ -795,7 +867,7 @@ bool runStage4(Session &s, unsigned stage) {
         return false;
     }
     setStage(4);
-    if (stage >= 4) frameLoop(s);
+    if (stage >= 4) frameLoop(s, fw, legacy != 0);
     return true;
 }
 }  // namespace

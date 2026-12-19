@@ -104,6 +104,8 @@
 #define TB_TLMM_EAST 0x0900000ULL
 #define TB_GPIO_STRIDE 0x1000
 #define TB_TLMM_IO_OFFSET 0x4
+#define TB_TLMM_IO_IN (1u << 0)
+#define TB_TLMM_IO_OUT (1u << 1)
 #define TB_TLMM_INTR_CFG_OFFSET 0x8
 #define TB_TLMM_INTR_STATUS_OFFSET 0xc
 
@@ -143,7 +145,7 @@
 // so mode 0. The sm7150-mainline NT36672C patch raises the controller limit to 8 MHz, but this board's DT says 5 MHz.
 #define TB_SPI_MODE 0
 #define TB_SPI_DEFAULT_HZ 5000000u
-#define TB_SPI_MAX_HZ 5000000u
+#define TB_SPI_MAX_HZ 9600000u
 
 // Panel. g7a 37_02_0b and g7a 36_02_0c are 0x438 x 0x960 = 1080 x 2400 (picasso.dts:22817 and 22935). The touch
 // matrix is 18 channels across the 1080-pixel axis and 36 channels along the 2400-pixel axis.
