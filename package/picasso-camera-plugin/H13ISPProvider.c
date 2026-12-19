@@ -1236,8 +1236,10 @@ static CFDictionaryRef picasso_make_sw_ci_opts(CFDictionaryRef inOpts) {
                                       &kCFTypeDictionaryKeyCallBacks,
                                       &kCFTypeDictionaryValueCallBacks);
     if (!m) return NULL;
-    CFStringRef key = (gCiSwKey && *gCiSwKey) ? *gCiSwKey : CFSTR("use_software_renderer");
-    CFDictionarySetValue(m, key, kCFBooleanTrue);
+    CFDictionarySetValue(m, CFSTR("software_renderer"), kCFBooleanTrue);
+    if (gCiSwKey && *gCiSwKey) {
+        CFDictionarySetValue(m, *gCiSwKey, kCFBooleanTrue);
+    }
     return m;
 }
 
@@ -1246,6 +1248,7 @@ static void *picasso_ci_cls_with_opts(void *cls, void *cmd, CFDictionaryRef opts
     CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
     void *res = gCiOrigClsWithOpts ? gCiOrigClsWithOpts(cls, cmd, sw ? sw : opts) : NULL;
     if (sw) CFRelease(sw);
+    trace_hook_once(10u, "CI_CLS_OK");
     return res;
 }
 
@@ -1265,6 +1268,7 @@ static void *picasso_ci_inst_init_with_opts(void *self, void *cmd, CFDictionaryR
     CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
     void *res = gCiOrigInstInitWithOpts ? gCiOrigInstInitWithOpts(self, cmd, sw ? sw : opts) : NULL;
     if (sw) CFRelease(sw);
+    trace_hook_once(11u, "CI_INIT_OK");
     return res;
 }
 
@@ -1526,13 +1530,13 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
 
             if (pObjcGetClass && pSelRegisterName && pClassGetClassMethod &&
                 pClassGetInstMethod && pMethodGetImp && pMethodSetImp) {
+                void *ciHandle = dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY | RTLD_GLOBAL);
                 void *ciCls = pObjcGetClass("CIContext");
-                if (!ciCls) {
-                    (void)dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY | RTLD_GLOBAL);
-                    ciCls = pObjcGetClass("CIContext");
-                }
                 if (ciCls) {
-                    gCiSwKey = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCIContextUseSoftwareRenderer");
+                    gCiSwKey = ciHandle ? (CFStringRef *)dlsym(ciHandle, "kCIContextUseSoftwareRenderer") : NULL;
+                    if (!gCiSwKey) {
+                        gCiSwKey = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCIContextUseSoftwareRenderer");
+                    }
                     gSelCiCtxWithOpts = pSelRegisterName("contextWithOptions:");
                     gSelCiInitWithOpts = pSelRegisterName("initWithOptions:");
 
@@ -1636,6 +1640,8 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
             }
         }
         trace_tag(&dev->cam, 19u, hookMask, (uint32_t)hasMtl, gHookTraceOpen, "CI_SW_HOOK");
+        trace_cfkey(&dev->cam, 19u, 1u, gCiSwKey ? 1u : 0u, 0,
+                    (gCiSwKey && *gCiSwKey) ? *gCiSwKey : CFSTR("<null-swkey>"));
     }
 #endif
     *outDevice = figDev;
