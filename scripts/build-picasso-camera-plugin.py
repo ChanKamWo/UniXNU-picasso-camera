@@ -65,7 +65,7 @@ def main():
 
     dylib_cmd = [
         clang, '-arch', 'arm64', '-isysroot', sdk, '-miphoneos-version-min=16.0',
-        '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-std=c11', '-fblocks', '-O2', '-Wall', '-Wextra', '-Werror',
         '-dynamiclib', '-Wl,-install_name,/System/Library/MediaCapture/H13ISP.mediacapture',
         *inc,
         str(plugin_dir / 'H13ISPProvider.c'),

@@ -13,6 +13,7 @@
 #ifdef PICASSO_H13ISP_HOST_TEST
 #include "PicassoH13IspTestEnv.h"
 #else
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -126,6 +127,13 @@ static const struct PicassoStreamFormatSpec kFrontFormats[4] = {
 
 struct PicassoCaptureDevice;
 
+struct PicassoOutputSlot {
+    const char *name;
+    CFDictionaryRef config;
+    int enabled;
+    void *handlerBlock;
+};
+
 struct PicassoCaptureStream {
     struct PicassoCaptureDevice *device;
     void *figStream;
@@ -150,6 +158,7 @@ struct PicassoCaptureStream {
     pthread_mutex_t lock;
     void *bufferQueue;
     void *stillBufferQueue;
+    struct PicassoOutputSlot outputs[4];
     struct PicassoSoftIspAeState ae;
     uint32_t lastSentExp;
     uint32_t lastSentGain;
@@ -213,6 +222,18 @@ static CFStringRef *pStrPropSuspendedByUser;
 static CFStringRef *pStrPropDeferAttachments;
 static CFStringRef *pStrNotifStarted;
 static CFStringRef *pStrNotifStopped;
+#ifndef PICASSO_H13ISP_HOST_TEST
+static CFStringRef *pAttMetaDict;
+static CFStringRef *pAttOrigPts;
+static CFStringRef *pMetaPortType;
+static CFStringRef *pMetaExpTime;
+static CFStringRef *pMetaAgc;
+static CFStringRef *pMetaIsoBase;
+static CFStringRef *pMetaCurFps;
+static CFStringRef *pMetaAeStable;
+static CFStringRef *pMetaAwbStable;
+static CFStringRef *pMetaZoomFactor;
+#endif
 
 #ifdef PICASSO_H13ISP_HOST_TEST
 static void resolve_cm_syms(void) {
@@ -282,6 +303,16 @@ static void resolve_cm_syms(void) {
     pStrPropDeferAttachments = sym_cfstr("kFigCaptureStreamProperty_DeferAdditionOfAttachments");
     pStrNotifStarted = sym_cfstr("kFigCaptureStreamNotification_StreamStarted");
     pStrNotifStopped = sym_cfstr("kFigCaptureStreamNotification_StreamStopped");
+    pAttMetaDict = sym_cfstr("kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+    pAttOrigPts = sym_cfstr("kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp");
+    pMetaPortType = sym_cfstr("kFigCaptureStreamMetadata_PortType");
+    pMetaExpTime = sym_cfstr("kFigCaptureStreamMetadata_ExposureTime");
+    pMetaAgc = sym_cfstr("kFigCaptureStreamMetadata_AGC");
+    pMetaIsoBase = sym_cfstr("kFigCaptureStreamMetadata_ISOBase");
+    pMetaCurFps = sym_cfstr("kFigCaptureStreamMetadata_CurrentFrameRate");
+    pMetaAeStable = sym_cfstr("kFigCaptureStreamMetadata_AEStable");
+    pMetaAwbStable = sym_cfstr("kFigCaptureStreamMetadata_AWBStable");
+    pMetaZoomFactor = sym_cfstr("kFigCaptureStreamMetadata_ZoomFactor");
 }
 #endif
 
@@ -340,14 +371,31 @@ static void dict_set_i32(CFMutableDictionaryRef dict, CFStringRef key, int32_t v
     }
 }
 
-static void add_supported_prop(CFMutableDictionaryRef dict, CFStringRef key, CFStringRef propType) {
+static void dict_set_f64(CFMutableDictionaryRef dict, CFStringRef key, double value) {
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &value);
+    if (num) {
+        CFDictionarySetValue(dict, key, num);
+        CFRelease(num);
+    }
+}
+
+static void add_supported_prop_rw(CFMutableDictionaryRef dict, CFStringRef key,
+                                  CFStringRef propType, CFStringRef access) {
     if (!dict || !key || !propType) return;
     CFMutableDictionaryRef meta = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (!meta) return;
     CFDictionarySetValue(meta, sym_or(pPropTypeKey, CFSTR("Type")), propType);
+    CFDictionarySetValue(meta, CFSTR("PropertyType"), propType);
+    if (access) {
+        CFDictionarySetValue(meta, CFSTR("ReadWriteStatus"), access);
+    }
     CFDictionarySetValue(dict, key, meta);
     CFRelease(meta);
+}
+
+static void add_supported_prop(CFMutableDictionaryRef dict, CFStringRef key, CFStringRef propType) {
+    add_supported_prop_rw(dict, key, propType, CFSTR("ReadOnly"));
 }
 
 static CFDictionaryRef build_device_supported_props(void) {
@@ -365,7 +413,7 @@ static CFDictionaryRef build_device_supported_props(void) {
 
 static CFDictionaryRef build_stream_supported_props(void) {
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 48, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        kCFAllocatorDefault, 56, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (!d) return NULL;
     CFStringRef tBool = sym_or(pPropTypeBoolean, CFSTR("Boolean"));
     CFStringRef tNum = sym_or(pPropTypeNumber, CFSTR("Number"));
@@ -375,64 +423,97 @@ static CFDictionaryRef build_stream_supported_props(void) {
     CFStringRef tBq = sym_or(pPropTypeBufferQueue, CFSTR("BufferQueue"));
     CFStringRef tFmt = sym_or(pPropTypeFormatDesc, CFSTR("FormatDescription"));
     CFStringRef tEnum = sym_or(pPropTypeEnum, CFSTR("Enumeration"));
+    CFStringRef aRO = CFSTR("ReadOnly");
+    CFStringRef aRW = CFSTR("ReadWrite");
+    CFStringRef aWO = CFSTR("WriteOnly");
 
-    add_supported_prop(d, sym_or(pStrPropSupportedFormats, CFSTR("SupportedFormatsArray")), tColl);
-    add_supported_prop(d, CFSTR("PortType"), tStr);
-    add_supported_prop(d, CFSTR("ModuleInfo"), tColl);
-    add_supported_prop(d, CFSTR("SensorID"), tNum);
-    add_supported_prop(d, CFSTR("SensorIDString"), tStr);
-    add_supported_prop(d, sym_or(pStrPropUniqueID, CFSTR("UniqueID")), tStr);
-    add_supported_prop(d, sym_or(pStrPropModelID, CFSTR("ModelID")), tStr);
-    add_supported_prop(d, sym_or(pStrPropManufacturer, CFSTR("Manufacturer")), tStr);
-    add_supported_prop(d, sym_or(pStrPropLocalizedName, CFSTR("LocalizedName")), tStr);
-    add_supported_prop(d, sym_or(pStrPropNonLocalizedName, CFSTR("NonLocalizedName")), tStr);
-    add_supported_prop(d, sym_or(pStrPropFormatIndex, CFSTR("FormatIndex")), tNum);
-    add_supported_prop(d, sym_or(pStrPropFormatDesc, CFSTR("FormatDescription")), tFmt);
-    add_supported_prop(d, sym_or(pStrPropMinFps, CFSTR("MinimumFrameRate")), tNum);
-    add_supported_prop(d, sym_or(pStrPropMaxFps, CFSTR("MaximumFrameRate")), tNum);
-    add_supported_prop(d, sym_or(pStrPropMaxAllowedFps, CFSTR("MaximumAllowedFrameRate")), tNum);
-    add_supported_prop(d, sym_or(pStrPropClock, CFSTR("Clock")), tClk);
-    add_supported_prop(d, sym_or(pStrPropBufferQueue, CFSTR("BufferQueue")), tBq);
-    add_supported_prop(d, sym_or(pStrPropStillQueue, CFSTR("StillImageBufferQueue")), tBq);
-    add_supported_prop(d, sym_or(pStrPropStillNow, CFSTR("StillImageCaptureNow")), tBool);
-    add_supported_prop(d, sym_or(pStrPropSuspendedByUser, CFSTR("SuspendedByUser")), tBool);
-    add_supported_prop(d, sym_or(pStrPropDeferAttachments, CFSTR("DeferAdditionOfAttachments")), tBool);
-    add_supported_prop(d, CFSTR("TorchAvailable"), tBool);
-    add_supported_prop(d, CFSTR("TorchSupported"), tBool);
-    add_supported_prop(d, CFSTR("TorchActive"), tBool);
-    add_supported_prop(d, CFSTR("TorchLevel"), tNum);
-    add_supported_prop(d, CFSTR("TorchOverheated"), tBool);
-    add_supported_prop(d, CFSTR("HasTorch"), tBool);
-    add_supported_prop(d, CFSTR("HasFlash"), tBool);
-    add_supported_prop(d, CFSTR("FlashSupported"), tBool);
-    add_supported_prop(d, CFSTR("FlashActive"), tBool);
-    add_supported_prop(d, CFSTR("FlashOverheated"), tBool);
-    add_supported_prop(d, CFSTR("FlashMode"), tEnum);
-    add_supported_prop(d, CFSTR("PixelSize"), tNum);
-    add_supported_prop(d, CFSTR("ZoomFactor"), tNum);
-    add_supported_prop(d, CFSTR("MaxZoomFactor"), tNum);
-    add_supported_prop(d, CFSTR("FocalLength"), tNum);
-    add_supported_prop(d, CFSTR("LensFNumber"), tNum);
+    add_supported_prop_rw(d, sym_or(pStrPropSupportedFormats, CFSTR("SupportedFormatsArray")), tColl, aRO);
+    add_supported_prop_rw(d, CFSTR("PortType"), tStr, aRO);
+    add_supported_prop_rw(d, CFSTR("ModuleInfo"), tColl, aRO);
+    add_supported_prop_rw(d, CFSTR("SensorID"), tNum, aRO);
+    add_supported_prop_rw(d, CFSTR("SensorIDString"), tStr, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropUniqueID, CFSTR("UniqueID")), tStr, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropModelID, CFSTR("ModelID")), tStr, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropManufacturer, CFSTR("Manufacturer")), tStr, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropLocalizedName, CFSTR("LocalizedName")), tStr, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropNonLocalizedName, CFSTR("NonLocalizedName")), tStr, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropFormatIndex, CFSTR("FormatIndex")), tNum, aRW);
+    add_supported_prop_rw(d, sym_or(pStrPropFormatDesc, CFSTR("FormatDescription")), tFmt, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropMinFps, CFSTR("MinimumFrameRate")), tNum, aRW);
+    add_supported_prop_rw(d, sym_or(pStrPropMaxFps, CFSTR("MaximumFrameRate")), tNum, aRW);
+    add_supported_prop_rw(d, sym_or(pStrPropMaxAllowedFps, CFSTR("MaximumAllowedFrameRate")), tNum, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropClock, CFSTR("Clock")), tClk, aRO);
+    add_supported_prop_rw(d, sym_or(pStrPropBufferQueue, CFSTR("BufferQueue")), tBq, aRW);
+    add_supported_prop_rw(d, sym_or(pStrPropStillQueue, CFSTR("StillImageBufferQueue")), tBq, aRW);
+    add_supported_prop_rw(d, sym_or(pStrPropStillNow, CFSTR("StillImageCaptureNow")), tBool, aWO);
+    add_supported_prop_rw(d, sym_or(pStrPropSuspendedByUser, CFSTR("SuspendedByUser")), tBool, aRW);
+    add_supported_prop_rw(d, sym_or(pStrPropDeferAttachments, CFSTR("DeferAdditionOfAttachments")), tBool, aRW);
+    add_supported_prop_rw(d, CFSTR("VideoOutputConfigurations"), tColl, aRW);
+    add_supported_prop_rw(d, CFSTR("VideoOutputsEnabled"), tColl, aRW);
+    add_supported_prop_rw(d, CFSTR("VideoOutputHandlers"), tColl, aWO);
+    add_supported_prop_rw(d, CFSTR("VideoOutputsColorInfo"), tColl, aRO);
+    add_supported_prop_rw(d, CFSTR("MultiOutputSupport"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("SupportedColorSpaces"), tColl, aRO);
+    add_supported_prop_rw(d, CFSTR("HasAutoFocusPositionSensor"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("TorchAvailable"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("TorchSupported"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("TorchActive"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("TorchLevel"), tNum, aRW);
+    add_supported_prop_rw(d, CFSTR("TorchOverheated"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("HasTorch"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("HasFlash"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("FlashSupported"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("FlashActive"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("FlashOverheated"), tBool, aRO);
+    add_supported_prop_rw(d, CFSTR("FlashMode"), tEnum, aRW);
+    add_supported_prop_rw(d, CFSTR("PixelSize"), tNum, aRO);
+    add_supported_prop_rw(d, CFSTR("ZoomFactor"), tNum, aRW);
+    add_supported_prop_rw(d, CFSTR("MaxZoomFactor"), tNum, aRO);
+    add_supported_prop_rw(d, CFSTR("FocalLength"), tNum, aRO);
+    add_supported_prop_rw(d, CFSTR("LensFNumber"), tNum, aRO);
     return d;
 }
 
-static CFDictionaryRef build_format_dict(const struct PicassoStreamFormatSpec *spec, uint32_t idx) {
+static CFDictionaryRef build_format_dict(const struct PicassoStreamFormatSpec *spec, uint32_t idx, uint32_t isFront) {
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 16, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        kCFAllocatorDefault, 32, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (!d) return NULL;
+    const int32_t outW = (int32_t)(spec->cropW ? spec->cropW : spec->width);
+    const int32_t outH = (int32_t)(spec->cropH ? spec->cropH : spec->height);
+    if (pCMVideoFormatDescriptionCreate) {
+        CMVideoFormatDescriptionRef fmtDesc = NULL;
+        if (pCMVideoFormatDescriptionCreate(
+                kCFAllocatorDefault, (uint32_t)kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                outW, outH, NULL, &fmtDesc) == 0 && fmtDesc) {
+            CFDictionarySetValue(d, CFSTR("FormatDescription"), fmtDesc);
+            CFRelease(fmtDesc);
+        }
+    }
     dict_set_i32(d, CFSTR("SensorWidth"), (int32_t)spec->width);
     dict_set_i32(d, CFSTR("SensorHeight"), (int32_t)spec->height);
     dict_set_i32(d, CFSTR("Width"), (int32_t)spec->width);
     dict_set_i32(d, CFSTR("Height"), (int32_t)spec->height);
+    dict_set_i32(d, CFSTR("VideoMaxWidth"), outW);
+    dict_set_i32(d, CFSTR("VideoMaxHeight"), outH);
+    dict_set_i32(d, CFSTR("HighResStillImageWidth"), outW);
+    dict_set_i32(d, CFSTR("HighResStillImageHeight"), outH);
     dict_set_i32(d, CFSTR("MaxFrameRate"), (int32_t)spec->maxFps);
     dict_set_i32(d, CFSTR("MinFrameRate"), 15);
+    dict_set_f64(d, CFSTR("VideoMinFrameRate"), 15.0);
+    dict_set_f64(d, CFSTR("VideoMaxFrameRate"), (double)spec->maxFps);
+    dict_set_f64(d, CFSTR("VideoFieldOfView"), isFront ? 78.0 : 76.0);
+    dict_set_i32(d, CFSTR("VideoMinIntegrationTime"), 100);
+    dict_set_i32(d, CFSTR("VideoMaxIntegrationTime"), 66666);
+    dict_set_i32(d, CFSTR("VideoRawBitDepth"), 10);
+    dict_set_f64(d, CFSTR("ISOBase"), 50.0);
+    dict_set_f64(d, CFSTR("DefaultAEMaxGain"), 16.0);
     dict_set_i32(d, CFSTR("FormatIndex"), (int32_t)idx);
     dict_set_i32(d, CFSTR("PixelFormat"), (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-    if (spec->binned) {
-        CFDictionarySetValue(d, CFSTR("Binned"), kCFBooleanTrue);
-    } else {
-        CFDictionarySetValue(d, CFSTR("Binned"), kCFBooleanFalse);
-    }
+    CFBooleanRef binned = spec->binned ? kCFBooleanTrue : kCFBooleanFalse;
+    CFDictionarySetValue(d, CFSTR("Binned"), binned);
+    CFDictionarySetValue(d, CFSTR("VideoIsBinned"), binned);
+    dict_set_i32(d, CFSTR("VideoBinningFactorHorizontal"), spec->binned ? 2 : 1);
+    dict_set_i32(d, CFSTR("VideoBinningFactorVertical"), spec->binned ? 2 : 1);
     if (spec->autoFocusSystem) {
         dict_set_i32(d, CFSTR("AutoFocusSystem"), (int32_t)spec->autoFocusSystem);
     }
@@ -457,7 +538,7 @@ static CFArrayRef build_supported_formats(const struct PicassoCaptureStream *st)
     CFMutableArrayRef arr = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)count, &kCFTypeArrayCallBacks);
     if (!arr) return NULL;
     for (uint32_t i = 0; i < count; ++i) {
-        CFDictionaryRef fd = build_format_dict(&specs[i], i);
+        CFDictionaryRef fd = build_format_dict(&specs[i], i, st->isFront);
         if (fd) {
             CFArrayAppendValue(arr, fd);
             CFRelease(fd);
@@ -481,10 +562,65 @@ static void sleep_ms(uint32_t ms) {
     (void)nanosleep(&ts, NULL);
 }
 
+static int find_output_slot_idx(CFStringRef key) {
+    if (!key) return -1;
+    if (CFEqual(key, CFSTR("PrimaryScaler"))) return 0;
+    if (CFEqual(key, CFSTR("SecondaryScaler"))) return 1;
+    if (CFEqual(key, CFSTR("StillImage"))) return 2;
+    if (CFEqual(key, CFSTR("StillImageRaw"))) return 3;
+    return -1;
+}
+
+static void attach_frame_metadata(const struct PicassoCaptureStream *st, CVPixelBufferRef pb,
+                                  CMSampleBufferRef sbuf, CMTime pts) {
+#ifdef PICASSO_H13ISP_HOST_TEST
+    (void)st; (void)pb; (void)sbuf; (void)pts;
+#else
+    if (!pb) return;
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                          kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                          kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                          kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+
+    CFMutableDictionaryRef meta = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 10, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!meta) return;
+
+    CFStringRef pt = st->isFront
+        ? sym_or(pPortTypeFront, CFSTR("PortTypeFront"))
+        : sym_or(pPortTypeBack, CFSTR("PortTypeBack"));
+    CFDictionarySetValue(meta, sym_or(pMetaPortType, CFSTR("PortType")), pt);
+    dict_set_f64(meta, sym_or(pMetaExpTime, CFSTR("ExposureTime")), 0.016);
+    dict_set_f64(meta, sym_or(pMetaAgc, CFSTR("AGC")), (double)(st->ae.gainQ8 ? st->ae.gainQ8 : 256u) / 256.0);
+    dict_set_f64(meta, sym_or(pMetaIsoBase, CFSTR("ISOBase")), 50.0);
+    dict_set_f64(meta, sym_or(pMetaCurFps, CFSTR("CurrentFrameRate")), (double)(st->maxFps ? st->maxFps : 30u));
+    CFDictionarySetValue(meta, sym_or(pMetaAeStable, CFSTR("AEStable")), kCFBooleanTrue);
+    CFDictionarySetValue(meta, sym_or(pMetaAwbStable, CFSTR("AWBStable")), kCFBooleanTrue);
+    dict_set_f64(meta, sym_or(pMetaZoomFactor, CFSTR("ZoomFactor")), 1.0);
+
+    CFDictionaryRef ptsDict = CMTimeCopyAsDictionary(pts, kCFAllocatorDefault);
+    if (ptsDict) {
+        CFStringRef kOrigPts = sym_or(pAttOrigPts, CFSTR("OriginalPresentationTimeStamp"));
+        CVBufferSetAttachment(pb, kOrigPts, ptsDict, kCVAttachmentMode_ShouldPropagate);
+        CFDictionarySetValue(meta, kOrigPts, ptsDict);
+        if (sbuf) CMSetAttachment(sbuf, kOrigPts, ptsDict, kCMAttachmentMode_ShouldPropagate);
+        CFRelease(ptsDict);
+    }
+
+    CFStringRef kMeta = sym_or(pAttMetaDict, CFSTR("MetadataDictionary"));
+    CVBufferSetAttachment(pb, kMeta, meta, kCVAttachmentMode_ShouldPropagate);
+    if (sbuf) CMSetAttachment(sbuf, kMeta, meta, kCMAttachmentMode_ShouldPropagate);
+    CFRelease(meta);
+#endif
+}
+
 static int emit_nv12_sample_buffer(struct PicassoCaptureStream *st, const uint8_t *raw10,
                                    uint32_t rawW, uint32_t rawH, uint32_t rawStride,
-                                   uint32_t bayer, uint64_t tsNs, void *targetQueue) {
-    if (!raw10 || !targetQueue || !pCMBufferQueueEnqueue) return -1;
+                                   uint32_t bayer, uint64_t tsNs, void *targetQueue,
+                                   void *handlerBlockCopy) {
+    if (!raw10 || (!targetQueue && !handlerBlockCopy)) return -1;
 
     CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -521,27 +657,42 @@ static int emit_nv12_sample_buffer(struct PicassoCaptureStream *st, const uint8_
         return -1;
     }
 
-    CMVideoFormatDescriptionRef fmt = NULL;
-    OSStatus stFmt = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmt);
-    if (stFmt != 0 || !fmt) {
-        CFRelease(pb);
-        return -1;
-    }
-
     CMSampleTimingInfo timing;
     memset(&timing, 0, sizeof(timing));
     timing.duration = CMTimeMake(1, (int32_t)(st->maxFps ? st->maxFps : 30u));
     timing.presentationTimeStamp = CMTimeMake((int64_t)(tsNs ? tsNs : 1u), 1000000000);
     timing.decodeTimeStamp = kCMTimeInvalid;
 
-    CMSampleBufferRef sbuf = NULL;
-    OSStatus stSb = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, fmt, &timing, &sbuf);
-    CFRelease(fmt);
-    CFRelease(pb);
-    if (stSb != 0 || !sbuf) return -1;
+    int eq = 0;
+    if (handlerBlockCopy) {
+        attach_frame_metadata(st, pb, NULL, timing.presentationTimeStamp);
+#ifndef PICASSO_H13ISP_HOST_TEST
+        typedef void (^PicassoPBHandler)(CVPixelBufferRef, CMTime, OSStatus);
+        PicassoPBHandler blk = (PicassoPBHandler)handlerBlockCopy;
+        blk(pb, timing.presentationTimeStamp, 0);
+#endif
+    }
 
-    int32_t eq = pCMBufferQueueEnqueue(targetQueue, sbuf);
-    CFRelease(sbuf);
+    if (targetQueue && pCMBufferQueueEnqueue) {
+        CMVideoFormatDescriptionRef fmt = NULL;
+        OSStatus stFmt = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmt);
+        if (stFmt == 0 && fmt) {
+            CMSampleBufferRef sbuf = NULL;
+            OSStatus stSb = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, fmt, &timing, &sbuf);
+            CFRelease(fmt);
+            if (stSb == 0 && sbuf) {
+                attach_frame_metadata(st, pb, sbuf, timing.presentationTimeStamp);
+                eq = pCMBufferQueueEnqueue(targetQueue, sbuf);
+                CFRelease(sbuf);
+            } else {
+                eq = -1;
+            }
+        } else {
+            eq = -1;
+        }
+    }
+
+    CFRelease(pb);
     return eq;
 }
 
@@ -556,6 +707,16 @@ static void *stream_worker(void *arg) {
         int running = st->running;
         void *previewQ = st->bufferQueue ? (void *)(uintptr_t)CFRetain((CFTypeRef)st->bufferQueue) : NULL;
         void *stillQ = st->stillBufferQueue ? (void *)(uintptr_t)CFRetain((CFTypeRef)st->stillBufferQueue) : NULL;
+        void *previewBlk = NULL;
+        void *stillBlk = NULL;
+#ifndef PICASSO_H13ISP_HOST_TEST
+        if (st->outputs[0].enabled && st->outputs[0].handlerBlock) {
+            previewBlk = Block_copy(st->outputs[0].handlerBlock);
+        }
+        if (st->outputs[2].enabled && st->outputs[2].handlerBlock) {
+            stillBlk = Block_copy(st->outputs[2].handlerBlock);
+        }
+#endif
         int wantStill = st->stillPending;
         uint32_t flashMode = st->flashMode;
         pthread_mutex_unlock(&st->lock);
@@ -563,6 +724,10 @@ static void *stream_worker(void *arg) {
         if (!running) {
             if (previewQ) CFRelease((CFTypeRef)previewQ);
             if (stillQ) CFRelease((CFTypeRef)stillQ);
+#ifndef PICASSO_H13ISP_HOST_TEST
+            if (previewBlk) Block_release(previewBlk);
+            if (stillBlk) Block_release(stillBlk);
+#endif
             break;
         }
 
@@ -583,16 +748,18 @@ static void *stream_worker(void *arg) {
             const uint32_t rstride = dresp.stride ? dresp.stride : (((rw + 3u) / 4u) * 5u);
 
             int previewEq = -1;
-            if (previewQ) {
-                previewEq = emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder, dresp.timestampNs, previewQ);
+            if (previewQ || previewBlk) {
+                previewEq = emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder,
+                                                    dresp.timestampNs, previewQ, previewBlk);
             }
             if (emitted < 3u && dev->camOpen) {
                 trace_tag(&dev->cam, 22u, emitted, dresp.frameSeq, previewEq, "EmitFrame");
             }
             ++emitted;
             if (wantStill) {
-                if (stillQ) {
-                    (void)emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder, dresp.timestampNs, stillQ);
+                if (stillQ || stillBlk) {
+                    (void)emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder,
+                                                  dresp.timestampNs, stillQ, stillBlk);
                 }
                 pthread_mutex_lock(&st->lock);
                 st->stillPending = 0;
@@ -616,6 +783,10 @@ static void *stream_worker(void *arg) {
 
         if (previewQ) CFRelease((CFTypeRef)previewQ);
         if (stillQ) CFRelease((CFTypeRef)stillQ);
+#ifndef PICASSO_H13ISP_HOST_TEST
+        if (previewBlk) Block_release(previewBlk);
+        if (stillBlk) Block_release(stillBlk);
+#endif
     }
 
     return NULL;
@@ -645,6 +816,18 @@ static void picasso_stream_finalize(void *obj) {
     if (st->stillBufferQueue) {
         CFRelease((CFTypeRef)st->stillBufferQueue);
         st->stillBufferQueue = NULL;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (st->outputs[i].config) {
+            CFRelease(st->outputs[i].config);
+            st->outputs[i].config = NULL;
+        }
+#ifndef PICASSO_H13ISP_HOST_TEST
+        if (st->outputs[i].handlerBlock) {
+            Block_release(st->outputs[i].handlerBlock);
+            st->outputs[i].handlerBlock = NULL;
+        }
+#endif
     }
     pthread_mutex_unlock(&st->lock);
     (void)pthread_mutex_destroy(&st->lock);
@@ -793,6 +976,59 @@ static int32_t picasso_stream_copy_property(void *obj, CFStringRef key, CFAlloca
         float fn = st->isFront ? 2.2f : 1.89f;
         *(CFTypeRef *)outVal = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &fn);
         rc = *(CFTypeRef *)outVal ? 0 : kPicassoFigErrAlloc;
+    } else if (key_matches(key, NULL, CFSTR("MultiOutputSupport"), NULL)) {
+        *(CFTypeRef *)outVal = CFRetain(kCFBooleanTrue);
+        rc = 0;
+    } else if (key_matches(key, NULL, CFSTR("HasAutoFocusPositionSensor"), NULL)) {
+        *(CFTypeRef *)outVal = CFRetain(kCFBooleanFalse);
+        rc = 0;
+    } else if (key_matches(key, NULL, CFSTR("SupportedColorSpaces"), NULL)) {
+        CFMutableArrayRef cs = CFArrayCreateMutable(kCFAllocatorDefault, 1, &kCFTypeArrayCallBacks);
+        if (cs) {
+            int32_t srgb = 0;
+            CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &srgb);
+            if (n) { CFArrayAppendValue(cs, n); CFRelease(n); }
+            *(CFTypeRef *)outVal = cs;
+            rc = 0;
+        } else {
+            rc = kPicassoFigErrAlloc;
+        }
+    } else if (key_matches(key, NULL, CFSTR("VideoOutputConfigurations"), NULL) ||
+               key_matches(key, NULL, CFSTR("VideoOutputsEnabled"), NULL)) {
+        int isEn = key_matches(key, NULL, CFSTR("VideoOutputsEnabled"), NULL);
+        CFMutableDictionaryRef d = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (d) {
+            pthread_mutex_lock(&st->lock);
+            for (int i = 0; i < 4; ++i) {
+                if (!st->outputs[i].name) continue;
+                CFStringRef ok = CFStringCreateWithCString(kCFAllocatorDefault, st->outputs[i].name, kCFStringEncodingUTF8);
+                if (ok) {
+                    if (isEn) CFDictionarySetValue(d, ok, st->outputs[i].enabled ? kCFBooleanTrue : kCFBooleanFalse);
+                    else if (st->outputs[i].config) CFDictionarySetValue(d, ok, st->outputs[i].config);
+                    CFRelease(ok);
+                }
+            }
+            pthread_mutex_unlock(&st->lock);
+            *(CFTypeRef *)outVal = d;
+            rc = 0;
+        } else {
+            rc = kPicassoFigErrAlloc;
+        }
+    } else if (key_matches(key, NULL, CFSTR("VideoOutputsColorInfo"), NULL)) {
+        CFMutableDictionaryRef ci = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (ci) {
+#ifndef PICASSO_H13ISP_HOST_TEST
+            CFDictionarySetValue(ci, CFSTR("CVImageBufferColorPrimaries"), kCVImageBufferColorPrimaries_ITU_R_709_2);
+            CFDictionarySetValue(ci, CFSTR("CVImageBufferTransferFunction"), kCVImageBufferTransferFunction_ITU_R_709_2);
+            CFDictionarySetValue(ci, CFSTR("CVImageBufferYCbCrMatrix"), kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+#endif
+            *(CFTypeRef *)outVal = ci;
+            rc = 0;
+        } else {
+            rc = kPicassoFigErrAlloc;
+        }
     }
     if (st->device && st->device->camOpen) {
         trace_cfkey(&st->device->cam, 4u, st->streamIndex, st->isFront, rc, key);
@@ -863,6 +1099,48 @@ static int32_t picasso_stream_set_property(void *obj, CFStringRef key, CFTypeRef
         pthread_mutex_lock(&st->lock);
         st->stillPending = 1;
         pthread_mutex_unlock(&st->lock);
+    } else if (key_matches(key, NULL, CFSTR("VideoOutputConfigurations"), NULL) ||
+               key_matches(key, NULL, CFSTR("VideoOutputsEnabled"), NULL) ||
+               key_matches(key, NULL, CFSTR("VideoOutputHandlers"), NULL)) {
+        if (val && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef d = (CFDictionaryRef)val;
+            CFIndex cnt = CFDictionaryGetCount(d);
+            if (cnt > 0) {
+                const void **keys = (const void **)calloc((size_t)cnt, sizeof(void *));
+                const void **vals = (const void **)calloc((size_t)cnt, sizeof(void *));
+                if (keys && vals) {
+                    int isCfg = key_matches(key, NULL, CFSTR("VideoOutputConfigurations"), NULL);
+                    int isEn = key_matches(key, NULL, CFSTR("VideoOutputsEnabled"), NULL);
+                    CFDictionaryGetKeysAndValues(d, keys, vals);
+                    pthread_mutex_lock(&st->lock);
+                    for (CFIndex i = 0; i < cnt; ++i) {
+                        if (!keys[i] || CFGetTypeID(keys[i]) != CFStringGetTypeID()) continue;
+                        int sidx = find_output_slot_idx((CFStringRef)keys[i]);
+                        if (sidx < 0 || !vals[i]) continue;
+                        if (isCfg && CFGetTypeID(vals[i]) == CFDictionaryGetTypeID()) {
+                            if (st->outputs[sidx].config) CFRelease(st->outputs[sidx].config);
+                            st->outputs[sidx].config = (CFDictionaryRef)CFRetain(vals[i]);
+                        } else if (isEn && CFGetTypeID(vals[i]) == CFBooleanGetTypeID()) {
+                            st->outputs[sidx].enabled = CFBooleanGetValue((CFBooleanRef)vals[i]) ? 1 : 0;
+                        } else if (!isCfg && !isEn && CFGetTypeID(vals[i]) == CFDictionaryGetTypeID()) {
+#ifndef PICASSO_H13ISP_HOST_TEST
+                            CFTypeRef blk = CFDictionaryGetValue((CFDictionaryRef)vals[i], CFSTR("PixelBufferHandler"));
+                            if (st->outputs[sidx].handlerBlock) {
+                                Block_release(st->outputs[sidx].handlerBlock);
+                                st->outputs[sidx].handlerBlock = NULL;
+                            }
+                            if (blk && blk != kCFNull && CFGetTypeID(blk) != CFNullGetTypeID()) {
+                                st->outputs[sidx].handlerBlock = Block_copy((void *)blk);
+                            }
+#endif
+                        }
+                    }
+                    pthread_mutex_unlock(&st->lock);
+                }
+                free(keys);
+                free(vals);
+            }
+        }
     } else if (key_matches(key, pStrPropMinFps, CFSTR("MinimumFrameRate"), NULL) ||
                key_matches(key, pStrPropMaxFps, CFSTR("MaximumFrameRate"), NULL)) {
         rc = 0;
@@ -954,10 +1232,29 @@ static int32_t picasso_stream_stop(void *streamObj) {
     return 0;
 }
 
-static int32_t picasso_stream_add_attachments(void *streamObj, void *sbuf, CFDictionaryRef opts) {
+static int32_t picasso_stream_add_attachments(void *streamObj, void *sbufVoid, CFDictionaryRef opts) {
     (void)streamObj;
-    (void)sbuf;
     (void)opts;
+#ifdef PICASSO_H13ISP_HOST_TEST
+    (void)sbufVoid;
+#else
+    CMSampleBufferRef sbuf = (CMSampleBufferRef)sbufVoid;
+    CVImageBufferRef pb = sbuf ? CMSampleBufferGetImageBuffer(sbuf) : NULL;
+    if (pb && sbuf) {
+        CFStringRef kMeta = sym_or(pAttMetaDict, CFSTR("MetadataDictionary"));
+        CFStringRef kOrigPts = sym_or(pAttOrigPts, CFSTR("OriginalPresentationTimeStamp"));
+        CFTypeRef meta = CVBufferCopyAttachment(pb, kMeta, NULL);
+        if (meta) {
+            CMSetAttachment(sbuf, kMeta, meta, kCMAttachmentMode_ShouldPropagate);
+            CFRelease(meta);
+        }
+        CFTypeRef origPts = CVBufferCopyAttachment(pb, kOrigPts, NULL);
+        if (origPts) {
+            CMSetAttachment(sbuf, kOrigPts, origPts, kCMAttachmentMode_ShouldPropagate);
+            CFRelease(origPts);
+        }
+    }
+#endif
     return 0;
 }
 
@@ -1172,6 +1469,10 @@ static int create_stream(CFAllocatorRef allocator, struct PicassoCaptureDevice *
     st->maxFps = 30u;
     st->outW = 1280u;
     st->outH = 960u;
+    st->outputs[0].name = "PrimaryScaler";
+    st->outputs[1].name = "SecondaryScaler";
+    st->outputs[2].name = "StillImage";
+    st->outputs[3].name = "StillImageRaw";
 
     if (sensorId < kPicassoSensorCount && dev->info.sensors[sensorId].width) {
         st->rawW = dev->info.sensors[sensorId].width;

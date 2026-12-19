@@ -47,6 +47,7 @@ typedef struct {
 #define kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ((FourCharCode)0x34323066u)
 #define kCFNumberSInt32Type 3
 #define kCFNumberFloatType 12
+#define kCFNumberFloat64Type 13
 #define kCFStringEncodingUTF8 0x08000100u
 
 extern const CFBooleanRef kCFBooleanTrue;
@@ -64,6 +65,11 @@ CFTypeRef CFRetain(CFTypeRef obj);
 void CFRelease(CFTypeRef obj);
 CFTypeID CFGetTypeID(CFTypeRef obj);
 CFTypeID CFNumberGetTypeID(void);
+CFTypeID CFStringGetTypeID(void);
+CFTypeID CFBooleanGetTypeID(void);
+CFTypeID CFDictionaryGetTypeID(void);
+int CFBooleanGetValue(CFBooleanRef b);
+CFStringRef CFStringCreateWithCString(CFAllocatorRef alloc, const char *cStr, uint32_t encoding);
 int CFEqual(CFTypeRef a, CFTypeRef b);
 int CFStringGetCString(CFStringRef str, char *buffer, CFIndex bufferSize, uint32_t encoding);
 
@@ -78,6 +84,8 @@ const void *CFArrayGetValueAtIndex(CFArrayRef arr, CFIndex idx);
 CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex cap, const void *kcb, const void *vcb);
 void CFDictionarySetValue(CFMutableDictionaryRef d, const void *k, const void *v);
 const void *CFDictionaryGetValue(CFDictionaryRef d, const void *k);
+CFIndex CFDictionaryGetCount(CFDictionaryRef d);
+void CFDictionaryGetKeysAndValues(CFDictionaryRef d, const void **keys, const void **values);
 
 CVReturn CVPixelBufferCreate(CFAllocatorRef alloc, size_t width, size_t height,
                              FourCharCode pixelFormatType, CFDictionaryRef attrs, CVPixelBufferRef *out);

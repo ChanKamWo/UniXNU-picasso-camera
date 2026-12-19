@@ -3,6 +3,9 @@
 #include "PicassoCameraRaw10.h"
 #include "PicassoCameraCalib.h"
 #include <stddef.h>
+#if defined(__APPLE__) && !defined(PICASSO_H13ISP_HOST_TEST)
+#include <dispatch/dispatch.h>
+#endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -179,33 +182,54 @@ static inline void rgb_to_y8_neon(const uint8_t *r, const uint8_t *g, const uint
 }
 #endif
 
-int picasso_softisp_raw10_to_nv12(
-    const uint8_t *raw10, uint32_t rawW, uint32_t rawH, uint32_t rawStride,
-    uint32_t bayerOrder, uint32_t sensorId,
-    uint8_t *outY, uint32_t outYStride, uint8_t *outUV, uint32_t outUVStride,
-    uint32_t outW, uint32_t outH, struct PicassoSoftIspAeState *ae) {
+struct PicassoRaw10SliceCtx {
+    const uint8_t *raw10;
+    uint32_t rawW, rawH, rawStride;
+    uint32_t bayer;
+    const struct PicassoSensorCalib *cal;
+    uint32_t black, span, rGainQ8, bGainQ8;
+    const int32_t *ccm;
+    uint32_t quadW, quadH;
+    uint8_t *outY;
+    uint32_t outYStride;
+    uint8_t *outUV;
+    uint32_t outUVStride;
+    uint32_t outW, outH;
+    int collectStats;
+    uint32_t slices;
+    uint64_t sumY[4], sumR[4], sumG[4], sumB[4];
+    uint32_t statCount[4];
+};
 
-    if (!raw10 || !outY || !outUV) return -22;
-    if (rawW < 4u || rawH < 4u || (rawW & 1u) || (rawH & 1u)) return -22;
-    if (outW < 2u || outH < 2u || (outW & 1u) || (outH & 1u)) return -22;
-    const uint32_t minRawStride = ((rawW + 3u) / 4u) * 5u;
-    if (rawStride < minRawStride || outYStride < outW || outUVStride < outW) return -22;
-
-    const struct PicassoSensorCalib *cal = &kPicassoCalib[sensorId < kPicassoCalibSensorCount ? sensorId : 0u];
-    const uint32_t black = cal->blackLevel;
-    const uint32_t span = (cal->whiteLevel > black) ? (cal->whiteLevel - black) : 1u;
-    const uint32_t rGainQ8 = (ae && ae->rGainQ8) ? ae->rGainQ8 : cal->defaultRGainQ8;
-    const uint32_t bGainQ8 = (ae && ae->bGainQ8) ? ae->bGainQ8 : cal->defaultBGainQ8;
-    const int32_t *ccm = cal->ccm5000Q10;
-    const uint32_t bayer = bayerOrder & 3u;
-    const uint32_t quadW = rawW >> 1;
-    const uint32_t quadH = rawH >> 1;
+static void picasso_raw10_slice_fn(void *ctxVoid, size_t sliceIdx) {
+    struct PicassoRaw10SliceCtx *c = (struct PicassoRaw10SliceCtx *)ctxVoid;
+    const uint32_t pairRows = c->outH >> 1;
+    const uint32_t yPairStart = (uint32_t)(((uint64_t)pairRows * (uint32_t)sliceIdx) / c->slices);
+    const uint32_t yPairEnd = (uint32_t)(((uint64_t)pairRows * ((uint32_t)sliceIdx + 1u)) / c->slices);
+    const struct PicassoSensorCalib *cal = c->cal;
+    const uint32_t black = c->black;
+    const uint32_t span = c->span;
+    const uint32_t rGainQ8 = c->rGainQ8;
+    const uint32_t bGainQ8 = c->bGainQ8;
+    const int32_t *ccm = c->ccm;
+    const uint32_t bayer = c->bayer;
+    const uint32_t quadW = c->quadW;
+    const uint32_t quadH = c->quadH;
+    const uint32_t outW = c->outW;
+    const uint32_t outH = c->outH;
+    const uint32_t rawStride = c->rawStride;
+    const uint32_t outYStride = c->outYStride;
+    const uint32_t outUVStride = c->outUVStride;
+    const uint8_t *raw10 = c->raw10;
+    uint8_t *outY = c->outY;
+    uint8_t *outUV = c->outUV;
 
     uint64_t sumY = 0u, sumR = 0u, sumG = 0u, sumB = 0u;
     uint32_t statCount = 0u;
 
-    for (uint32_t oy = 0; oy < outH; oy += 2u) {
-        uint8_t *uvDst = outUV + (size_t)(oy >> 1) * outUVStride;
+    for (uint32_t yp = yPairStart; yp < yPairEnd; ++yp) {
+        const uint32_t oy = yp << 1;
+        uint8_t *uvDst = outUV + (size_t)yp * outUVStride;
         const uint32_t qy0 = (uint32_t)(((uint64_t)oy * quadH) / outH);
         const uint32_t qy1 = (uint32_t)(((uint64_t)(oy + 1u) * quadH) / outH);
         const uint32_t sy0 = ((qy0 < quadH ? qy0 : quadH - 1u) << 1);
@@ -250,13 +274,13 @@ int picasso_softisp_raw10_to_nv12(
                     unpack_raw10_pair(rb, qxs[dx], &bl, &br);
 
                     uint32_t rawR = 0u, rawG = 0u, rawB = 0u;
-                    if (bayer == 0u) {        /* BGGR */
+                    if (bayer == 0u) {
                         rawB = tl; rawG = (tr + bl) >> 1; rawR = br;
-                    } else if (bayer == 1u) { /* GBRG */
+                    } else if (bayer == 1u) {
                         rawG = (tl + br) >> 1; rawB = tr; rawR = bl;
-                    } else if (bayer == 2u) { /* GRBG */
+                    } else if (bayer == 2u) {
                         rawG = (tl + br) >> 1; rawR = tr; rawB = bl;
-                    } else {                  /* RGGB */
+                    } else {
                         rawR = tl; rawG = (tr + bl) >> 1; rawB = br;
                     }
 
@@ -271,7 +295,7 @@ int picasso_softisp_raw10_to_nv12(
                     gLin = (gLin * bilerp_lsc(cal->lscG, gx[dx], fx[dx], gy[dy], fy[dy])) >> 8;
                     bLin = (bLin * bilerp_lsc(cal->lscB, gx[dx], fx[dx], gy[dy], fy[dy])) >> 8;
 
-                    if (ae && ((ox + dx) & 7u) == 0u && ((oy + dy) & 7u) == 0u) {
+                    if (c->collectStats && ((ox + dx) & 7u) == 0u && ((oy + dy) & 7u) == 0u) {
                         if (gLin > 10u && gLin < 980u) {
                             sumR += rLin;
                             sumG += gLin;
@@ -307,7 +331,7 @@ int picasso_softisp_raw10_to_nv12(
                     uint8_t *yDst = dy ? yDst1 : yDst0;
                     yDst[ox + dx] = yVal;
 #endif
-                    if (ae && ((ox + dx) & 7u) == 0u && ((oy + dy) & 7u) == 0u) {
+                    if (c->collectStats && ((ox + dx) & 7u) == 0u && ((oy + dy) & 7u) == 0u) {
                         sumY += yVal;
                         ++statCount;
                     }
@@ -343,6 +367,69 @@ int picasso_softisp_raw10_to_nv12(
 #endif
     }
 
+    c->sumY[sliceIdx] = sumY;
+    c->sumR[sliceIdx] = sumR;
+    c->sumG[sliceIdx] = sumG;
+    c->sumB[sliceIdx] = sumB;
+    c->statCount[sliceIdx] = statCount;
+}
+
+int picasso_softisp_raw10_to_nv12(
+    const uint8_t *raw10, uint32_t rawW, uint32_t rawH, uint32_t rawStride,
+    uint32_t bayerOrder, uint32_t sensorId,
+    uint8_t *outY, uint32_t outYStride, uint8_t *outUV, uint32_t outUVStride,
+    uint32_t outW, uint32_t outH, struct PicassoSoftIspAeState *ae) {
+
+    if (!raw10 || !outY || !outUV) return -22;
+    if (rawW < 4u || rawH < 4u || (rawW & 1u) || (rawH & 1u)) return -22;
+    if (outW < 2u || outH < 2u || (outW & 1u) || (outH & 1u)) return -22;
+    const uint32_t minRawStride = ((rawW + 3u) / 4u) * 5u;
+    if (rawStride < minRawStride || outYStride < outW || outUVStride < outW) return -22;
+
+    const struct PicassoSensorCalib *cal = &kPicassoCalib[sensorId < kPicassoCalibSensorCount ? sensorId : 0u];
+    const uint32_t black = cal->blackLevel;
+    struct PicassoRaw10SliceCtx ctx = {
+        raw10, rawW, rawH, rawStride,
+        bayerOrder & 3u,
+        cal,
+        black,
+        (cal->whiteLevel > black) ? (cal->whiteLevel - black) : 1u,
+        (ae && ae->rGainQ8) ? ae->rGainQ8 : cal->defaultRGainQ8,
+        (ae && ae->bGainQ8) ? ae->bGainQ8 : cal->defaultBGainQ8,
+        cal->ccm5000Q10,
+        rawW >> 1, rawH >> 1,
+        outY, outYStride,
+        outUV, outUVStride,
+        outW, outH,
+        ae != NULL,
+#if defined(__APPLE__) && !defined(PICASSO_H13ISP_HOST_TEST)
+        (outH >= 128u) ? 4u : 1u,
+#else
+        1u,
+#endif
+        {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0},
+    };
+
+#if defined(__APPLE__) && !defined(PICASSO_H13ISP_HOST_TEST)
+    if (ctx.slices > 1u) {
+        dispatch_apply_f(ctx.slices, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                         &ctx, picasso_raw10_slice_fn);
+    } else {
+        picasso_raw10_slice_fn(&ctx, 0u);
+    }
+#else
+    picasso_raw10_slice_fn(&ctx, 0u);
+#endif
+
+    uint64_t sumY = 0u, sumR = 0u, sumG = 0u, sumB = 0u;
+    uint32_t statCount = 0u;
+    for (uint32_t s = 0u; s < ctx.slices; ++s) {
+        sumY += ctx.sumY[s];
+        sumR += ctx.sumR[s];
+        sumG += ctx.sumG[s];
+        sumB += ctx.sumB[s];
+        statCount += ctx.statCount[s];
+    }
     update_ae_awb(ae, sumY, sumR, sumG, sumB, statCount);
     return 0;
 }

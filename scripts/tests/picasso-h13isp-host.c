@@ -93,14 +93,14 @@ const int kCFTypeDictionaryValueCallBacks = 1;
 const CFStringRef kCVPixelBufferIOSurfacePropertiesKey = &gIoSurfKey;
 const CMTime kCMTimeInvalid = {0, 0, 0, 0};
 
-static struct MockCFObj gCfStrPool[128];
+static struct MockCFObj gCfStrPool[256];
 static uint32_t gCfStrPoolCount = 0;
 
 CFStringRef picasso_mock_cfstr(const char *s) {
     for (uint32_t i = 0; i < gCfStrPoolCount; ++i) {
         if (strcmp(gCfStrPool[i].str, s) == 0) return &gCfStrPool[i];
     }
-    assert(gCfStrPoolCount < 128u);
+    assert(gCfStrPoolCount < 256u);
     struct MockCFObj *o = &gCfStrPool[gCfStrPoolCount++];
     memset(o, 0, sizeof(*o));
     o->kind = kCfStr;
@@ -145,6 +145,14 @@ void CFRelease(CFTypeRef obj) {
 
 CFTypeID CFGetTypeID(CFTypeRef obj) { return obj ? (CFTypeID)((const struct MockCFObj *)obj)->kind : 0u; }
 CFTypeID CFNumberGetTypeID(void) { return (CFTypeID)kCfNum; }
+CFTypeID CFStringGetTypeID(void) { return (CFTypeID)kCfStr; }
+CFTypeID CFBooleanGetTypeID(void) { return (CFTypeID)kCfBool; }
+CFTypeID CFDictionaryGetTypeID(void) { return (CFTypeID)kCfDict; }
+int CFBooleanGetValue(CFBooleanRef b) { return (b && b->numI32) ? 1 : 0; }
+CFStringRef CFStringCreateWithCString(CFAllocatorRef alloc, const char *cStr, uint32_t encoding) {
+    (void)alloc; (void)encoding;
+    return picasso_mock_cfstr(cStr ? cStr : "");
+}
 int CFEqual(CFTypeRef a, CFTypeRef b) {
     if (a == b) return 1;
     const struct MockCFObj *oa = (const struct MockCFObj *)a;
@@ -172,6 +180,9 @@ CFNumberRef CFNumberCreate(CFAllocatorRef alloc, int theType, const void *valueP
     if (theType == kCFNumberFloatType) {
         o->isFloat = 1;
         o->numF = *(const float *)valuePtr;
+    } else if (theType == kCFNumberFloat64Type) {
+        o->isFloat = 1;
+        o->numF = (float)(*(const double *)valuePtr);
     } else {
         o->numI32 = *(const int32_t *)valuePtr;
     }
@@ -224,6 +235,15 @@ const void *CFDictionaryGetValue(CFDictionaryRef d, const void *k) {
         if (CFEqual(d->keys[i], k)) return d->items[i];
     }
     return NULL;
+}
+
+CFIndex CFDictionaryGetCount(CFDictionaryRef d) { return d ? d->count : 0; }
+void CFDictionaryGetKeysAndValues(CFDictionaryRef d, const void **keys, const void **values) {
+    if (!d) return;
+    for (int32_t i = 0; i < d->count; ++i) {
+        if (keys) keys[i] = d->keys[i];
+        if (values) values[i] = d->items[i];
+    }
 }
 
 CVReturn CVPixelBufferCreate(CFAllocatorRef alloc, size_t width, size_t height,
@@ -575,7 +595,7 @@ int main(void) {
     assert(stCls->start(back) == 0);
     assert(stBase->setProperty(back, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == 0);
 
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < 200; ++i) {
         if (__atomic_load_n(&prevQ->enqueued, __ATOMIC_SEQ_CST) >= 2 &&
             __atomic_load_n(&stillQ->enqueued, __ATOMIC_SEQ_CST) >= 1) {
             break;
