@@ -17,6 +17,7 @@
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -1316,6 +1317,55 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
             accMask |= (1u << 2);
         }
         trace_tag(&dev->cam, 13u, accMask, 0u, 0, "CAM_PATHS");
+
+        uintptr_t cacheSlide = 0u;
+        uint32_t icnt = _dyld_image_count();
+        for (uint32_t i = 0; i < icnt; ++i) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm && strstr(nm, "CMCapture")) {
+                cacheSlide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+                break;
+            }
+        }
+        if (cacheSlide == 0u) {
+            for (uint32_t i = 0; i < icnt; ++i) {
+                const char *nm = _dyld_get_image_name(i);
+                if (nm && strstr(nm, "CoreMedia")) {
+                    cacheSlide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+                    break;
+                }
+            }
+        }
+        trace_tag(&dev->cam, 14u, (uint32_t)((uint64_t)cacheSlide >> 32),
+                  (uint32_t)((uint64_t)cacheSlide & 0xffffffffu), 0, "CACHE_SLIDE");
+        if (cacheSlide != 0u) {
+            static const uint64_t kCrashUnslid[7] = {
+                0x194b3858cULL, 0x194b38924ULL, 0x1949e1884ULL,
+                0x1949a3114ULL, 0x1949a2f10ULL, 0x1a2166508ULL, 0x1a2166800ULL,
+            };
+            for (uint32_t k = 0; k < 7u; ++k) {
+                const void *pc = (const void *)(cacheSlide + (uintptr_t)kCrashUnslid[k]);
+                Dl_info di;
+                memset(&di, 0, sizeof(di));
+                int ok = dladdr(pc, &di);
+                const char *baseName = "<none>";
+                if (ok && di.dli_fname) {
+                    const char *slash = strrchr(di.dli_fname, '/');
+                    baseName = slash ? (slash + 1) : di.dli_fname;
+                }
+                uint32_t foff = (ok && di.dli_fbase)
+                    ? (uint32_t)((uintptr_t)pc - (uintptr_t)di.dli_fbase) : 0u;
+                uint32_t soff = (ok && di.dli_saddr)
+                    ? (uint32_t)((uintptr_t)pc - (uintptr_t)di.dli_saddr) : 0u;
+                trace_tag(&dev->cam, 15u, k, foff, ok, baseName);
+                const char *sn = (ok && di.dli_sname) ? di.dli_sname : "<nosym>";
+                size_t snLen = strlen(sn);
+                trace_tag(&dev->cam, 16u, k, soff, (int32_t)snLen, sn);
+                if (snLen > 31u) {
+                    trace_tag(&dev->cam, 17u, k, soff, (int32_t)snLen, sn + 31u);
+                }
+            }
+        }
     }
 #endif
     *outDevice = figDev;

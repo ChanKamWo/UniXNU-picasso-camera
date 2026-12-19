@@ -182,6 +182,10 @@ struct CamssState {
     uint32_t irqCount = 0;
     uint32_t errorCount = 0;
     int32_t lastError = 0;
+    uint32_t diagCsi2Irq = 0;
+    uint32_t diagRdiIrq = 0;
+    uint32_t diagVfeSt0 = 0;
+    uint32_t diagBus1 = 0;
 };
 
 CamssState gC;
@@ -508,6 +512,64 @@ const char *powerUpCamccCoreLogged(HwIo &io) {
     return nullptr;
 }
 
+const char *enableCsiphyClocksLogged(HwIo &io, uint8_t idx) {
+    static constexpr uint32_t kTimerRcgs[3] = {kRcgCsi0PhyTimer, kRcgCsi1PhyTimer, kRcgCsi2PhyTimer};
+    static constexpr uint32_t kTimerCbcrs[3] = {kCbcrCsi0PhyTimer, kCbcrCsi1PhyTimer, kCbcrCsi2PhyTimer};
+    static constexpr uint32_t kPhyCbcrs[3] = {kCbcrCsiphy0, kCbcrCsiphy1, kCbcrCsiphy2};
+    if (idx > 2u) {
+        IOLog("PICASSO_CAMSS csiphy-clk-fail idx=%u sub=bad_idx\n", idx);
+        return "csiphy_bad_idx";
+    }
+    const char *sub = nullptr;
+    if (!camcc_set_rcg(io, kRcgCphyRx, 5u, 4u)) sub = "rcg_cphy_rx";
+    else if (!camcc_set_rcg(io, kTimerRcgs[idx], 2u, 3u)) sub = "rcg_csi_timer";
+    else if (!camcc_enable_cbcr(io, kTimerCbcrs[idx])) sub = "cbcr_csi_timer";
+    else if (!camcc_enable_cbcr(io, kPhyCbcrs[idx])) sub = "cbcr_csiphy";
+    if (sub) {
+        IOLog("PICASSO_CAMSS csiphy-clk-fail idx=%u sub=%s\n", idx, sub);
+    }
+    return sub;
+}
+
+const char *enableVfePipeLogged(HwIo &io, uint8_t vfe_idx) {
+    const char *sub = nullptr;
+    uint32_t regOff = 0u;
+    if (vfe_idx == 0u) {
+        const uint32_t gv = io.camcc_read(kGdscIfe0);
+        if (gv & 2u) io.camcc_write(kGdscIfe0, gv & ~2u);
+        if (!camcc_enable_gdsc(io, kGdscIfe0)) { sub = "gdsc_ife0"; regOff = kGdscIfe0; }
+        else if (!camcc_set_rcg(io, kRcgIfe0, 6u, 1u)) { sub = "rcg_ife0"; regOff = kRcgIfe0; }
+        else if (!camcc_set_rcg(io, kRcgIfe0Csid, 5u, 4u)) { sub = "rcg_ife0_csid"; regOff = kRcgIfe0Csid; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe0Axi)) { sub = "cbcr_ife0_axi"; regOff = kCbcrIfe0Axi; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe0CphyRx)) { sub = "cbcr_ife0_cphy_rx"; regOff = kCbcrIfe0CphyRx; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe0Csid)) { sub = "cbcr_ife0_csid"; regOff = kCbcrIfe0Csid; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe0)) { sub = "cbcr_ife0"; regOff = kCbcrIfe0; }
+    } else if (vfe_idx == 1u) {
+        const uint32_t gv = io.camcc_read(kGdscIfe1);
+        if (gv & 2u) io.camcc_write(kGdscIfe1, gv & ~2u);
+        if (!camcc_enable_gdsc(io, kGdscIfe1)) { sub = "gdsc_ife1"; regOff = kGdscIfe1; }
+        else if (!camcc_set_rcg(io, kRcgIfe1, 6u, 1u)) { sub = "rcg_ife1"; regOff = kRcgIfe1; }
+        else if (!camcc_set_rcg(io, kRcgIfe1Csid, 5u, 4u)) { sub = "rcg_ife1_csid"; regOff = kRcgIfe1Csid; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe1Axi)) { sub = "cbcr_ife1_axi"; regOff = kCbcrIfe1Axi; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe1CphyRx)) { sub = "cbcr_ife1_cphy_rx"; regOff = kCbcrIfe1CphyRx; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe1Csid)) { sub = "cbcr_ife1_csid"; regOff = kCbcrIfe1Csid; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfe1)) { sub = "cbcr_ife1"; regOff = kCbcrIfe1; }
+    } else if (vfe_idx == 2u) {
+        if (!camcc_set_rcg(io, kRcgIfeLite, 3u, 1u)) { sub = "rcg_ife_lite"; regOff = kRcgIfeLite; }
+        else if (!camcc_set_rcg(io, kRcgIfeLiteCsid, 5u, 4u)) { sub = "rcg_ife_lite_csid"; regOff = kRcgIfeLiteCsid; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfeLiteCphyRx)) { sub = "cbcr_ife_lite_cphy_rx"; regOff = kCbcrIfeLiteCphyRx; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfeLiteCsid)) { sub = "cbcr_ife_lite_csid"; regOff = kCbcrIfeLiteCsid; }
+        else if (!camcc_enable_cbcr(io, kCbcrIfeLite)) { sub = "cbcr_ife_lite"; regOff = kCbcrIfeLite; }
+    } else {
+        sub = "vfe_bad_idx";
+    }
+    if (sub) {
+        const uint32_t regVal = regOff ? io.camcc_read(regOff) : 0u;
+        IOLog("PICASSO_CAMSS vfe-clk-fail vfe=%u sub=%s val=%x\n", vfe_idx, sub, regVal);
+    }
+    return sub;
+}
+
 void configureSensorTlmmMux(HwIo &io, const SensorHardwareSpec &spec) {
     static constexpr uint8_t kMclkPins[3] = {kGpioMclk0, kGpioMclk1, kGpioMclk2};
     static constexpr uint32_t kMclkDriveMa[3] = {4u, 4u, 6u};
@@ -533,6 +595,10 @@ void framePollWorker(void *, wait_result_t) {
         uint32_t csi2Irq = 0u, rdiIrq = 0u, vfeSt0 = 0u, bus1 = 0u;
         csid_ack_irq(io, spec.csid_idx, &csi2Irq, &rdiIrq);
         vfe_ack_irq(io, spec.vfe_idx, &vfeSt0, &bus1);
+        gC.diagCsi2Irq |= csi2Irq;
+        gC.diagRdiIrq |= rdiIrq;
+        gC.diagVfeSt0 |= vfeSt0;
+        gC.diagBus1 |= bus1;
 
         if ((csi2Irq & kCsidCsi2Errors) || (rdiIrq & kCsidRdiOverflow)) {
             ++gC.errorCount;
@@ -632,12 +698,27 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
             failStage = ccFail;
         }
     }
-    if (!err && (!camcc_enable_cci(io, spec.cci_bus) ||
-                 !camcc_enable_mclk(io, spec.mclk_idx) ||
-                 !camcc_enable_csiphy(io, spec.csiphy_idx) ||
-                 !camcc_enable_vfe_pipe(io, spec.vfe_idx))) {
+    if (!err && !camcc_enable_cci(io, spec.cci_bus)) {
         err = EIO;
-        failStage = "camcc_pipe";
+        failStage = "camcc_cci";
+    }
+    if (!err && !camcc_enable_mclk(io, spec.mclk_idx)) {
+        err = EIO;
+        failStage = "camcc_mclk";
+    }
+    if (!err) {
+        const char *f = enableCsiphyClocksLogged(io, spec.csiphy_idx);
+        if (f) {
+            err = EIO;
+            failStage = f;
+        }
+    }
+    if (!err) {
+        const char *f = enableVfePipeLogged(io, spec.vfe_idx);
+        if (f) {
+            err = EIO;
+            failStage = f;
+        }
     }
 
     if (!err) {
@@ -659,12 +740,18 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
     }
     if (!err) {
         const uint64_t linkHz = sensor_link_freq_hz(camId);
-        if (csiphy_configure(io, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios, linkHz) ||
-            !csid_reset(io, spec.csid_idx) ||
-            csid_configure_rdi0(io, spec.csid_idx, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios) ||
-            !vfe_reset(io, spec.vfe_idx)) {
+        if (csiphy_configure(io, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios, linkHz)) {
             err = EIO;
-            failStage = "csiphy";
+            failStage = "csiphy_cfg";
+        } else if (!csid_reset(io, spec.csid_idx)) {
+            err = EIO;
+            failStage = "csid_rst";
+        } else if (csid_configure_rdi0(io, spec.csid_idx, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios)) {
+            err = EIO;
+            failStage = "csid_cfg";
+        } else if (!vfe_reset(io, spec.vfe_idx)) {
+            err = EIO;
+            failStage = "vfe_rst";
         }
     }
     if (!err) {
@@ -706,6 +793,10 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
     gC.framesCaptured = 0;
     gC.framesDropped = 0;
     gC.irqCount = 0;
+    gC.diagCsi2Irq = 0;
+    gC.diagRdiIrq = 0;
+    gC.diagVfeSt0 = 0;
+    gC.diagBus1 = 0;
     bzero(gC.slotUserHeld, sizeof(gC.slotUserHeld));
 
     gC.workerExited = false;
@@ -729,10 +820,13 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
     resp->height = spec.active_height;
     resp->stride = spec.rdi_stride;
     resp->bayerOrder = transportBayerForCam(camId);
+    const uint32_t csidHw = io.csid_read(spec.csid_idx, kCsidHwVersion);
+    const uint32_t vfeHw = io.vfe_read(spec.vfe_idx, kVfeHwVersion);
+    const uint32_t cpasHw = rd32(gC.cpas, 0u);
     IOLockUnlock(gC.lock);
 
-    IOLog("PICASSO_CAMSS start ok sensor=%s chip=%x %ux%u stride=%u slots=%u ring=%u cpas=%x\n",
-          spec.name, chipId, resp->width, resp->height, resp->stride, slots, resp->ringBytes, rd32(gC.cpas, 0u));
+    IOLog("PICASSO_CAMSS start ok sensor=%s chip=%x %ux%u stride=%u slots=%u ring=%u cpas=%x csid_hw=%x vfe_hw=%x\n",
+          spec.name, chipId, resp->width, resp->height, resp->stride, slots, resp->ringBytes, cpasHw, csidHw, vfeHw);
     return 0;
 }
 
@@ -831,9 +925,11 @@ void camssGetStats(uint32_t *framesCaptured, uint32_t *framesDropped,
     IOLockUnlock(gC.lock);
 }
 
-void probeAllSensorsWorker(void *, wait_result_t) {
+void probeAllSensorsWorker(void *arg, wait_result_t) {
+    const unsigned probeMode = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
     IOSleep(3000);
     IOLockLock(gC.lock);
+    bool i2cOk = false;
     if (gC.streaming) {
         IOLog("PICASSO_CAMSS probe skip stage=streaming\n");
     } else if (!ensureMmioLocked()) {
@@ -863,10 +959,106 @@ void probeAllSensorsWorker(void *, wait_result_t) {
                     IOLog("PICASSO_CAMSS probe sensor=%s cci=%u.%u addr=%02x chip=%x err=%d\n",
                           spec.name, spec.cci_bus, spec.cci_master, spec.i2c_addr, chipId, err);
                 }
+                i2cOk = true;
             }
         }
     }
     IOLockUnlock(gC.lock);
+
+    if (i2cOk && probeMode == 2u) {
+        static constexpr uint32_t kTestOrder[3] = {
+            kPicassoSensorRearUltraWide,  // OV8856 (D-PHY 2-lane, VFE0)
+            kPicassoSensorFront,          // S5K3T2 (D-PHY 4-lane, VFE1)
+            kPicassoSensorRearWide,       // IMX686 (C-PHY 3-trio, VFE-Lite0)
+        };
+        for (uint32_t ti = 0; ti < 3u; ++ti) {
+            const uint32_t sid = kTestOrder[ti];
+            const uint32_t camId = transportToCameraId(sid);
+            const SensorHardwareSpec &spec = kSensorSpecs[camId];
+
+            PicassoCameraStartReq req {};
+            req.sensorId = sid;
+            req.ringSlots = 3u;
+            req.flags = 0u;
+            PicassoCameraStartResp resp {};
+            IOMemoryDescriptor *ringDesc = nullptr;
+
+            int src = camssStartStream(&req, &resp, &ringDesc);
+            if (src != 0) {
+                IOLog("PICASSO_CAMSS selftest start-fail sid=%u err=%d\n", sid, src);
+                continue;
+            }
+
+            for (uint32_t f = 0; f < 3u; ++f) {
+                PicassoCameraDequeueReq dreq {};
+                dreq.timeoutMs = 1500u;
+                dreq.flags = 0u;
+                PicassoCameraDequeueResp dresp {};
+                int drc = camssDequeueFrame(&dreq, &dresp);
+                if (drc == 0 && dresp.hasFrame && ringDesc && dresp.filledBytes >= 16u) {
+                    static constexpr uint32_t kChunks = 64u;
+                    static constexpr uint32_t kChunkLen = 16u;
+                    uint8_t chunk[kChunkLen];
+                    uint32_t nz = 0u;
+                    uint32_t totalSamples = 0u;
+                    uint32_t minB = 255u;
+                    uint32_t maxB = 0u;
+                    uint64_t sumB = 0u;
+                    const uint32_t span = dresp.filledBytes - kChunkLen;
+                    for (uint32_t c = 0; c < kChunks; ++c) {
+                        const uint32_t pos = (kChunks > 1u)
+                            ? static_cast<uint32_t>((uint64_t(span) * c) / (kChunks - 1u))
+                            : 0u;
+                        const IOByteCount got = ringDesc->readBytes(
+                            IOByteCount(dresp.slotOffset) + pos, chunk, kChunkLen);
+                        for (IOByteCount k = 0; k < got; ++k) {
+                            const uint32_t v = chunk[k];
+                            if (v != 0u) ++nz;
+                            if (v < minB) minB = v;
+                            if (v > maxB) maxB = v;
+                            sumB += v;
+                            ++totalSamples;
+                        }
+                    }
+                    const uint32_t mean = totalSamples ? static_cast<uint32_t>(sumB / totalSamples) : 0u;
+                    if (!totalSamples) minB = 0u;
+                    IOLog("PICASSO_CAMSS selftest frame sid=%u seq=%u slot=%u bytes=%u nz=%u/%u min=%u max=%u mean=%u\n",
+                          sid, dresp.frameSeq, dresp.slotIndex, dresp.filledBytes,
+                          nz, totalSamples, minB, maxB, mean);
+                    (void)camssReleaseFrame(dresp.slotIndex);
+                } else {
+                    IOLog("PICASSO_CAMSS selftest dequeue sid=%u iter=%u err=%d\n", sid, f, drc);
+                    break;
+                }
+            }
+
+            IOLockLock(gC.lock);
+            const uint32_t cap = gC.framesCaptured;
+            const uint32_t irq = gC.irqCount;
+            const uint32_t errs = gC.errorCount;
+            const uint32_t csi2 = gC.diagCsi2Irq;
+            const uint32_t rdi = gC.diagRdiIrq;
+            const uint32_t vfe0 = gC.diagVfeSt0;
+            const uint32_t bus1 = gC.diagBus1;
+            const uint32_t wm0St = gC.vfe[spec.vfe_idx].va ? rd32(gC.vfe[spec.vfe_idx], kWm0Status0) : 0u;
+            uint32_t fsr = 0u;
+            uint64_t far = 0u;
+            if (gC.smmuReady && gC.smmu.va) {
+                const unsigned cb = (gC.smmuPlan.pages + gC.smmuPlan.bank) * 4096u;
+                fsr = rd32(gC.smmu, cb + 0x58u);
+                far = uint64_t(rd32(gC.smmu, cb + 0x60u)) |
+                      (uint64_t(rd32(gC.smmu, cb + 0x64u)) << 32);
+            }
+            IOLockUnlock(gC.lock);
+
+            IOLog("PICASSO_CAMSS selftest summary sid=%u cap=%u irq=%u err=%u csi2=%x rdi=%x vfe0=%x bus1=%x wm0=%x smmu_fsr=%x smmu_far=%llx\n",
+                  sid, cap, irq, errs, csi2, rdi, vfe0, bus1, wm0St, fsr,
+                  static_cast<unsigned long long>(far));
+
+            if (ringDesc) ringDesc->release();
+            (void)camssStopStream();
+        }
+    }
     thread_terminate(current_thread());
 }
 
@@ -891,9 +1083,10 @@ extern "C" void picasso_camss_start(void) {
 
     unsigned probe = 0;
     PE_parse_boot_argn("picasso-cam-probe", &probe, sizeof(probe));
-    if (probe == 1u) {
+    if (probe == 1u || probe == 2u) {
         thread_t t = nullptr;
-        if (kernel_thread_start(probeAllSensorsWorker, nullptr, &t) == KERN_SUCCESS) {
+        if (kernel_thread_start(probeAllSensorsWorker,
+                                reinterpret_cast<void *>(uintptr_t(probe)), &t) == KERN_SUCCESS) {
             thread_deallocate(t);
         }
     }
