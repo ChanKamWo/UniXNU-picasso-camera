@@ -347,6 +347,49 @@ void unmapRingInSmmuLocked() {
     dmaFreeRaw(&gC.ringBuf);
 }
 
+void dumpCmdDbVrmNames(const uint8_t *db, uint32_t size) {
+    if (!db || size < 144u || cmd_db_le32(db + 4u) != kCmdDbMagic) return;
+    char line[128];
+    unsigned lineLen = 0;
+    unsigned inLine = 0;
+    for (unsigned r = 0; r < 8u; ++r) {
+        const uint8_t *slave = db + 8u + r * 16u;
+        const uint16_t slv = cmd_db_le16(slave);
+        if (slv != kCmdDbSlvVrm) continue;
+        const uint32_t headers = 144u + cmd_db_le16(slave + 2u);
+        const uint32_t count = cmd_db_le16(slave + 6u);
+        if (headers > size || count > (size - headers) / 24u) return;
+        for (uint32_t j = 0; j < count; ++j) {
+            const uint8_t *entry = db + headers + j * 24u;
+            char name[9];
+            unsigned k = 0;
+            for (; k < 8u && entry[k]; ++k) name[k] = char(entry[k]);
+            name[k] = '\0';
+            if (!k) continue;
+            if (inLine > 0u && lineLen + 1u + k >= sizeof(line) - 1u) {
+                line[lineLen] = '\0';
+                IOLog("PICASSO_CAMSS cmddb-vrm: %s\n", line);
+                lineLen = 0;
+                inLine = 0;
+            }
+            if (inLine > 0u) line[lineLen++] = ' ';
+            memcpy(line + lineLen, name, k);
+            lineLen += k;
+            ++inLine;
+            if (inLine == 8u) {
+                line[lineLen] = '\0';
+                IOLog("PICASSO_CAMSS cmddb-vrm: %s\n", line);
+                lineLen = 0;
+                inLine = 0;
+            }
+        }
+    }
+    if (inLine > 0u) {
+        line[lineLen] = '\0';
+        IOLog("PICASSO_CAMSS cmddb-vrm: %s\n", line);
+    }
+}
+
 int enableParentVrmRailsLocked() {
     const uint32_t fullLen = uint32_t(gC.cmdDb.bytes);
     uint8_t *buf = static_cast<uint8_t *>(IOMalloc(fullLen));
@@ -361,9 +404,48 @@ int enableParentVrmRailsLocked() {
     auto vrmWrite = [](uint32_t addr, uint32_t val) -> int {
         return picasso_rpmh_active_write(addr, val);
     };
-    int rc = vrm_enable_all(buf, fullLen, vrmWrite);
+    int rc = 0;
+    bool dumpedVrm = false;
+    for (const auto &rail : kParentVrmRails) {
+        uint32_t addr = 0u;
+        int e = picasso_vrm_lookup(buf, fullLen, rail.name, &addr);
+        if (e == -2) {
+            IOLog("PICASSO_CAMSS vrm rail=%s missing-in-cmddb (skip)\n", rail.name);
+            if (!dumpedVrm) {
+                dumpedVrm = true;
+                dumpCmdDbVrmNames(buf, fullLen);
+            }
+            continue;
+        }
+        if (e != 0) {
+            IOLog("PICASSO_CAMSS vrm rail=%s lookup-err=%d\n", rail.name, e);
+            rc = EIO;
+            break;
+        }
+        e = vrm_enable_rail(vrmWrite, addr, rail.mv, rail.mode);
+        IOLog("PICASSO_CAMSS vrm rail=%s addr=%x mv=%u err=%d\n", rail.name, addr, rail.mv, e);
+        if (e != 0) {
+            rc = EIO;
+            break;
+        }
+    }
     IOFree(buf, fullLen);
-    return rc ? EIO : 0;
+    return rc;
+}
+
+const char *powerUpCamccCoreLogged(HwIo &io) {
+    if (!gcc_enable_camera(io)) return "gcc_enable_camera";
+    if (!camcc_enable_lucid_pll(io, kCamCcPll0, kCamCcPll0Cfg)) return "pll0";
+    if (!camcc_enable_zonda_pll2_v2(io)) return "pll2";
+    if (!camcc_enable_lucid_pll(io, kCamCcPll3, kCamCcPll3Cfg)) return "pll3";
+    if (!camcc_set_rcg(io, kRcgSlowAhb, 3u, 9u)) return "rcg_slow_ahb";
+    if (!camcc_set_rcg(io, kRcgFastAhb, 2u, 7u)) return "rcg_fast_ahb";
+    if (!camcc_set_rcg(io, kRcgCamnocAxi, 5u, 3u)) return "rcg_camnoc_axi";
+    if (!camcc_enable_gdsc(io, kGdscTitanTop)) return "gdsc_titan_top";
+    if (!camcc_enable_cbcr(io, kCbcrCoreAhb)) return "cbcr_core_ahb";
+    if (!camcc_enable_cbcr(io, kCbcrCpasAhb)) return "cbcr_cpas_ahb";
+    if (!camcc_enable_cbcr(io, kCbcrCamnocAxi)) return "cbcr_camnoc_axi";
+    return nullptr;
 }
 
 void configureSensorTlmmMux(HwIo &io, const SensorHardwareSpec &spec) {
@@ -477,32 +559,43 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
     const uint32_t slotBytes = (frameBytes + 4095u) & ~4095u;
 
     int err = 0;
-    if (!ensureSmmuLocked()) err = EIO;
-    if (!err) err = enableParentVrmRailsLocked();
+    const char *failStage = "none";
+    if (!ensureSmmuLocked()) { err = EIO; failStage = "smmu"; }
+    if (!err && (err = enableParentVrmRailsLocked())) { failStage = "vrm"; }
 
     HwIo io {};
     io.activeCciBus = spec.cci_bus;
-    if (!err && !camcc_power_up_core(io)) err = EIO;
+    if (!err) {
+        const char *ccFail = powerUpCamccCoreLogged(io);
+        if (ccFail) {
+            err = EIO;
+            failStage = ccFail;
+        }
+    }
     if (!err && (!camcc_enable_cci(io, spec.cci_bus) ||
                  !camcc_enable_mclk(io, spec.mclk_idx) ||
                  !camcc_enable_csiphy(io, spec.csiphy_idx) ||
                  !camcc_enable_vfe_pipe(io, spec.vfe_idx))) {
         err = EIO;
+        failStage = "camcc_pipe";
     }
 
     if (!err) {
         configureSensorTlmmMux(io, spec);
-        if (sensor_power_on(io, camId)) err = EIO;
+        if (sensor_power_on(io, camId)) { err = EIO; failStage = "power"; }
     }
     if (!err && (!cci_reset(io) || cci_init_master(io, spec.cci_master, true))) {
         err = EIO;
+        failStage = "cci";
     }
     uint32_t chipId = 0;
     if (!err && sensor_identify(io, spec.cci_master, camId, &chipId)) {
         err = ENODEV;
+        failStage = "id";
     }
     if (!err && !mapRingInSmmuLocked(slotBytes, slots)) {
         err = ENOMEM;
+        failStage = "ring";
     }
     if (!err) {
         const uint64_t linkHz = sensor_link_freq_hz(camId);
@@ -511,6 +604,7 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
             csid_configure_rdi0(io, spec.csid_idx, spec.csiphy_idx, spec.is_cphy, spec.lanes_or_trios) ||
             !vfe_reset(io, spec.vfe_idx)) {
             err = EIO;
+            failStage = "csiphy";
         }
     }
     if (!err) {
@@ -518,6 +612,7 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         if (vfe_configure_rdi0_wm(io, spec.vfe_idx, gC.ringBuf.iova,
                                   gC.ringBuf.iova + slotBytes, frameBytes)) {
             err = EIO;
+            failStage = "vfe";
         }
     }
     if (!err) {
@@ -525,6 +620,7 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         const bool colorBar = (req->flags & 1u) != 0u;
         if (sensor_start_stream(io, spec.cci_master, camId, colorBar)) {
             err = EIO;
+            failStage = "stream";
         }
     }
     if (err) {
@@ -536,7 +632,7 @@ int camssStartStream(const PicassoCameraStartReq *req, PicassoCameraStartResp *r
         gC.lastError = err;
         ++gC.errorCount;
         IOLockUnlock(gC.lock);
-        IOLog("PICASSO_CAMSS start fail cam=%s chip=%x err=%d\n", spec.name, chipId, err);
+        IOLog("PICASSO_CAMSS start fail stage=%s cam=%s chip=%x err=%d\n", failStage, spec.name, chipId, err);
         return err;
     }
 
@@ -678,22 +774,35 @@ void camssGetStats(uint32_t *framesCaptured, uint32_t *framesDropped,
 void probeAllSensorsWorker(void *, wait_result_t) {
     IOSleep(3000);
     IOLockLock(gC.lock);
-    if (!gC.streaming && ensureMmioLocked() && !enableParentVrmRailsLocked()) {
-        HwIo io {};
-        if (camcc_power_up_core(io)) {
-            for (uint32_t camId = 0; camId < kCameraCount; ++camId) {
-                const SensorHardwareSpec &spec = kSensorSpecs[camId];
-                io.activeCciBus = spec.cci_bus;
-                uint32_t chipId = 0;
-                int err = 0;
-                if (!camcc_enable_cci(io, spec.cci_bus) || !camcc_enable_mclk(io, spec.mclk_idx)) err = -1;
-                configureSensorTlmmMux(io, spec);
-                if (!err && sensor_power_on(io, camId)) err = -2;
-                if (!err && (!cci_reset(io) || cci_init_master(io, spec.cci_master, true))) err = -3;
-                if (!err) err = sensor_identify(io, spec.cci_master, camId, &chipId);
-                (void)sensor_power_off(io, camId);
-                IOLog("PICASSO_CAMSS probe sensor=%s cci=%u.%u addr=%02x chip=%x err=%d\n",
-                      spec.name, spec.cci_bus, spec.cci_master, spec.i2c_addr, chipId, err);
+    if (gC.streaming) {
+        IOLog("PICASSO_CAMSS probe skip stage=streaming\n");
+    } else if (!ensureMmioLocked()) {
+        IOLog("PICASSO_CAMSS probe fail stage=mmio\n");
+    } else {
+        int vrmErr = enableParentVrmRailsLocked();
+        IOLog("PICASSO_CAMSS probe stage=vrm err=%d\n", vrmErr);
+        if (!vrmErr) {
+            HwIo io {};
+            const char *ccFail = powerUpCamccCoreLogged(io);
+            if (ccFail) {
+                IOLog("PICASSO_CAMSS probe fail stage=camcc sub=%s\n", ccFail);
+            } else {
+                IOLog("PICASSO_CAMSS probe stage=camcc ok\n");
+                for (uint32_t camId = 0; camId < kCameraCount; ++camId) {
+                    const SensorHardwareSpec &spec = kSensorSpecs[camId];
+                    io.activeCciBus = spec.cci_bus;
+                    uint32_t chipId = 0;
+                    int err = 0;
+                    if (!camcc_enable_cci(io, spec.cci_bus)) err = -1;
+                    else if (!camcc_enable_mclk(io, spec.mclk_idx)) err = -2;
+                    configureSensorTlmmMux(io, spec);
+                    if (!err && sensor_power_on(io, camId)) err = -3;
+                    if (!err && (!cci_reset(io) || cci_init_master(io, spec.cci_master, true))) err = -4;
+                    if (!err) err = sensor_identify(io, spec.cci_master, camId, &chipId);
+                    (void)sensor_power_off(io, camId);
+                    IOLog("PICASSO_CAMSS probe sensor=%s cci=%u.%u addr=%02x chip=%x err=%d\n",
+                          spec.name, spec.cci_bus, spec.cci_master, spec.i2c_addr, chipId, err);
+                }
             }
         }
     }

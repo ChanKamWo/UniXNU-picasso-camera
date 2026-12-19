@@ -181,11 +181,13 @@ def main():
     identity = [
         ('model', b'iPhone10,3\0' if args.iphone_identity else b'iPad7,1\0' if args.ipad_identity else b'picasso-first-boot\0'),
         *([('target-type', b'D22\0' if args.iphone_identity else b'J120\0')] if apple_identity else []),
+        *([('target-sub-type', b'D22AP\0')] if args.iphone_identity else []),
     ]
     tree = node('device-tree', [
         *identity,
-        # Root compatible strings of the compiled board DT (xiaomi,picasso / qcom,lito).
-        ('compatible', b'xiaomi,picasso\0qcom,lito\0qcom,lito-mtp\0'),
+        # Root compatible strings: put D22AP first when iphone_identity is active so
+        # MobileGestalt/CMCapture match D22 while preserving Qualcomm board strings.
+        ('compatible', b'D22AP\0xiaomi,picasso\0qcom,lito\0qcom,lito-mtp\0' if args.iphone_identity else b'xiaomi,picasso\0qcom,lito\0qcom,lito-mtp\0'),
         ('#address-cells', struct.pack('<I', 2)),
         ('#size-cells', struct.pack('<I', 2)),
     ], [
@@ -249,7 +251,7 @@ def main():
         # Artwork values come from the original d22ap product node. The native
         # display still needs separate logical-geometry/ABI qualification.
         node('product', [('product-name', b'iPhone X\0' if args.iphone_identity else b'iPad Pro (12.9-inch) (2nd generation)\0' if args.ipad_identity else b'Redmi K30 5G\0'),
-                         ('model', b'xiaomi,picasso\0'),
+                         ('model', b'D22AP\0' if args.iphone_identity else b'xiaomi,picasso\0'),
                          *([('product-description', b'iPhone X\0' if args.iphone_identity else b'iPad Pro (12.9-inch) (2nd generation)\0'),
                             *([('product-id', bytes.fromhex('fd079b298144a7deb4d7c87fef3eb474d8f0e7eb'))] if args.iphone_identity else []),
                             ('artwork-device-idiom', b'phone\0' if args.iphone_identity else b'pad\0'),
