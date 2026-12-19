@@ -18,6 +18,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 #include "PicassoCameraClient.h"
@@ -1237,11 +1238,14 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
 
     trace_tag(&dev->cam, 1u, dev->streamCount, backSensor, 0, "DeviceCreate");
 #ifndef PICASSO_H13ISP_HOST_TEST
-    {
+    static int gDiagOnce = 0;
+    if (!gDiagOnce) {
+        gDiagOnce = 1;
+        void *mgHandle = NULL;
         uint8_t (*pMGGetBoolAnswer)(CFStringRef) =
             (uint8_t (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGGetBoolAnswer");
         if (!pMGGetBoolAnswer) {
-            void *mgHandle = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY | RTLD_NOLOAD);
+            mgHandle = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY | RTLD_NOLOAD);
             if (mgHandle) {
                 pMGGetBoolAnswer = (uint8_t (*)(CFStringRef))dlsym(mgHandle, "MGGetBoolAnswer");
             }
@@ -1255,7 +1259,7 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
             if (pMGGetBoolAnswer(CFSTR("still-camera"))) mgMask |= (1u << 3);
             if (pMGGetBoolAnswer(CFSTR("video-camera"))) mgMask |= (1u << 4);
             if (pMGGetBoolAnswer(CFSTR("flashlight"))) mgMask |= (1u << 5);
-            if (pMGGetBoolAnswer(CFSTR("autofocus-camera"))) mgMask |= (1u << 6);
+            if (pMGGetBoolAnswer(CFSTR("auto-focus-camera"))) mgMask |= (1u << 6);
         }
         uint32_t symMask = 0u;
         if (pPropSupportedPropsDict && *pPropSupportedPropsDict) symMask |= (1u << 0);
@@ -1270,6 +1274,48 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
         if (pStrPropSupportedFormats && *pStrPropSupportedFormats) {
             trace_cfkey(&dev->cam, 11u, 0u, 0u, 0, *pStrPropSupportedFormats);
         }
+
+        CFTypeRef (*pMGCopyAnswer)(CFStringRef) =
+            (CFTypeRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        if (!pMGCopyAnswer) {
+            if (!mgHandle) {
+                mgHandle = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY | RTLD_NOLOAD);
+            }
+            if (mgHandle) {
+                pMGCopyAnswer = (CFTypeRef (*)(CFStringRef))dlsym(mgHandle, "MGCopyAnswer");
+            }
+        }
+        if (pMGCopyAnswer) {
+            CFTypeRef v = pMGCopyAnswer(CFSTR("HWModelStr"));
+            if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+                trace_cfkey(&dev->cam, 12u, 1u, 0u, 0, (CFStringRef)v);
+            } else {
+                trace_tag(&dev->cam, 12u, 1u, v ? 1u : 0u, 0, "<no-hwmodel>");
+            }
+            if (v) CFRelease(v);
+
+            v = pMGCopyAnswer(CFSTR("ProductType"));
+            if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+                trace_cfkey(&dev->cam, 12u, 2u, 0u, 0, (CFStringRef)v);
+            } else {
+                trace_tag(&dev->cam, 12u, 2u, v ? 1u : 0u, 0, "<no-prod>");
+            }
+            if (v) CFRelease(v);
+        } else {
+            trace_tag(&dev->cam, 12u, 0u, 0u, -1, "<no-mgcopy>");
+        }
+
+        uint32_t accMask = 0u;
+        if (access("/System/Library/PrivateFrameworks/CMCapture.framework/D22/AVCaptureSession.plist", R_OK) == 0) {
+            accMask |= (1u << 0);
+        }
+        if (access("/System/Library/PrivateFrameworks/CMCapture.framework/D22/CameraSetup.plist", R_OK) == 0) {
+            accMask |= (1u << 1);
+        }
+        if (access("/System/Library/MediaCapture/H13ISP.mediacapture", R_OK) == 0) {
+            accMask |= (1u << 2);
+        }
+        trace_tag(&dev->cam, 13u, accMask, 0u, 0, "CAM_PATHS");
     }
 #endif
     *outDevice = figDev;
