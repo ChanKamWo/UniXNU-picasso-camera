@@ -27,6 +27,7 @@
 extern "C" {
 void picasso_camss_start(void);
 kern_return_t thread_terminate(thread_t);
+int picasso_rpmh_vote_venus_bcms(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -430,21 +431,80 @@ int enableParentVrmRailsLocked() {
         }
     }
     IOFree(buf, fullLen);
+    if (!rc && picasso_rpmh_vote_venus_bcms) {
+        int bcmErr = picasso_rpmh_vote_venus_bcms();
+        IOLog("PICASSO_CAMSS bcm-vote err=%d\n", bcmErr);
+    }
     return rc;
 }
 
+bool enableGccCameraBranch(HwIo &io, uint32_t off, const char *name,
+                           bool clearHwcg, bool allowHwcg, bool allowDeferred) {
+    const uint32_t before = io.gcc_read(off);
+    const uint32_t target = (clearHwcg && (before & 2u)) ? ((before & ~2u) | 1u) : (before | 1u);
+    io.gcc_write(off, target);
+    const uint32_t after = io.gcc_read(off);
+    if (allowHwcg && (after & 2u) != 0u) {
+        IOLog("PICASSO_CAMSS gcc-hwcg %s off=%x before=%x after=%x\n", name, off, before, after);
+        return true;
+    }
+    bool ok = false;
+    for (unsigned i = 0; i < 5000u; ++i) {
+        if ((io.gcc_read(off) & kCbcrClkOffBit) == 0u) {
+            ok = true;
+            break;
+        }
+        io.delay_us(1u);
+    }
+    const uint32_t finalVal = io.gcc_read(off);
+    IOLog("PICASSO_CAMSS gcc-cbcr %s off=%x before=%x after=%x ok=%u\n",
+          name, off, before, finalVal, ok ? 1u : 0u);
+    return ok || allowDeferred;
+}
+
 const char *powerUpCamccCoreLogged(HwIo &io) {
-    if (!gcc_enable_camera(io)) return "gcc_enable_camera";
-    if (!camcc_enable_lucid_pll(io, kCamCcPll0, kCamCcPll0Cfg)) return "pll0";
-    if (!camcc_enable_zonda_pll2_v2(io)) return "pll2";
-    if (!camcc_enable_lucid_pll(io, kCamCcPll3, kCamCcPll3Cfg)) return "pll3";
+    if (!enableGccCameraBranch(io, kGccCameraAhbClk, "cam_ahb", true, true, false)) return "gcc_cam_ahb";
+    if (!enableGccCameraBranch(io, kGccCameraXoClk, "cam_xo", false, true, false)) return "gcc_cam_xo";
+    (void)enableGccCameraBranch(io, kGccQmipCameraNrtAhbClk, "qmip_nrt", false, true, true);
+    (void)enableGccCameraBranch(io, kGccQmipCameraRtAhbClk, "qmip_rt", false, true, true);
+    const bool hfOk = enableGccCameraBranch(io, kGccCameraHfAxiClk, "hf_axi", false, true, true);
+    const bool sfOk = enableGccCameraBranch(io, kGccCameraSfAxiClk, "sf_axi", false, true, true);
+    (void)hfOk;
+    (void)sfOk;
+    if (!camcc_enable_lucid_pll(io, kCamCcPll0, kCamCcPll0Cfg)) {
+        IOLog("PICASSO_CAMSS pll-fail name=pll0 mode=%x op=%x\n",
+              io.camcc_read(kCamCcPll0), io.camcc_read(kCamCcPll0 + 0x38u));
+        return "pll0";
+    }
+    if (!camcc_enable_zonda_pll2_v2(io)) {
+        IOLog("PICASSO_CAMSS pll-fail name=pll2 mode=%x op=%x\n",
+              io.camcc_read(kCamCcPll2), io.camcc_read(kCamCcPll2 + 0x28u));
+        return "pll2";
+    }
+    if (!camcc_enable_lucid_pll(io, kCamCcPll3, kCamCcPll3Cfg)) {
+        IOLog("PICASSO_CAMSS pll-fail name=pll3 mode=%x op=%x\n",
+              io.camcc_read(kCamCcPll3), io.camcc_read(kCamCcPll3 + 0x38u));
+        return "pll3";
+    }
     if (!camcc_set_rcg(io, kRcgSlowAhb, 3u, 9u)) return "rcg_slow_ahb";
     if (!camcc_set_rcg(io, kRcgFastAhb, 2u, 7u)) return "rcg_fast_ahb";
     if (!camcc_set_rcg(io, kRcgCamnocAxi, 5u, 3u)) return "rcg_camnoc_axi";
-    if (!camcc_enable_gdsc(io, kGdscTitanTop)) return "gdsc_titan_top";
+    const uint32_t gv = io.camcc_read(kGdscTitanTop);
+    if (gv & 2u) {
+        io.camcc_write(kGdscTitanTop, gv & ~2u);
+    }
+    if (!camcc_enable_gdsc(io, kGdscTitanTop)) {
+        IOLog("PICASSO_CAMSS gdsc-fail name=titan_top val=%x\n", io.camcc_read(kGdscTitanTop));
+        return "gdsc_titan_top";
+    }
     if (!camcc_enable_cbcr(io, kCbcrCoreAhb)) return "cbcr_core_ahb";
     if (!camcc_enable_cbcr(io, kCbcrCpasAhb)) return "cbcr_cpas_ahb";
     if (!camcc_enable_cbcr(io, kCbcrCamnocAxi)) return "cbcr_camnoc_axi";
+    const uint32_t hfPost = io.gcc_read(kGccCameraHfAxiClk);
+    const uint32_t sfPost = io.gcc_read(kGccCameraSfAxiClk);
+    if ((hfPost & kCbcrClkOffBit) || (sfPost & kCbcrClkOffBit)) {
+        IOLog("PICASSO_CAMSS gcc-axi-post hf=%x sf=%x\n", hfPost, sfPost);
+    }
     return nullptr;
 }
 
