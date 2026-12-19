@@ -548,6 +548,8 @@ static int emit_nv12_sample_buffer(struct PicassoCaptureStream *st, const uint8_
 static void *stream_worker(void *arg) {
     struct PicassoCaptureStream *st = (struct PicassoCaptureStream *)arg;
     struct PicassoCaptureDevice *dev = st->device;
+    uint32_t emitted = 0u;
+    int loggedDeqErr = 0;
 
     while (1) {
         pthread_mutex_lock(&st->lock);
@@ -580,9 +582,14 @@ static void *stream_worker(void *arg) {
             const uint32_t rh = dresp.height ? dresp.height : st->rawH;
             const uint32_t rstride = dresp.stride ? dresp.stride : (((rw + 3u) / 4u) * 5u);
 
+            int previewEq = -1;
             if (previewQ) {
-                (void)emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder, dresp.timestampNs, previewQ);
+                previewEq = emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder, dresp.timestampNs, previewQ);
             }
+            if (emitted < 3u && dev->camOpen) {
+                trace_tag(&dev->cam, 22u, emitted, dresp.frameSeq, previewEq, "EmitFrame");
+            }
+            ++emitted;
             if (wantStill) {
                 if (stillQ) {
                     (void)emit_nv12_sample_buffer(st, rawPtr, rw, rh, rstride, st->bayerOrder, dresp.timestampNs, stillQ);
@@ -600,6 +607,10 @@ static void *stream_worker(void *arg) {
                 (void)picasso_cam_client_set_ae(&dev->cam, st->ae.exposureLines, st->ae.gainQ8);
             }
         } else {
+            if (!loggedDeqErr && drc != 0 && dev->camOpen) {
+                loggedDeqErr = 1;
+                trace_tag(&dev->cam, 23u, st->sensorId, 0u, drc, "DequeueErr");
+            }
             sleep_ms(5u);
         }
 
@@ -887,6 +898,9 @@ static int32_t picasso_stream_start(void *streamObj) {
     struct PicassoCameraStartResp sresp;
     memset(&sresp, 0, sizeof(sresp));
     int rc = picasso_cam_client_start_stream(&st->device->cam, &sreq, &sresp);
+    if (st->device->camOpen) {
+        trace_tag(&st->device->cam, 21u, st->sensorId, sresp.width, rc, "StartStreamRC");
+    }
     if (rc != 0) {
         pthread_mutex_unlock(&st->lock);
         return kPicassoFigErrUnsupported;
@@ -1184,14 +1198,36 @@ static int create_stream(CFAllocatorRef allocator, struct PicassoCaptureDevice *
 #ifndef PICASSO_H13ISP_HOST_TEST
 typedef void *(*PicassoCiClsOptsImp)(void *self, void *cmd, CFDictionaryRef opts);
 typedef void *(*PicassoCiClsNoArgImp)(void *self, void *cmd);
+typedef void *(*PicassoCiEaglImp)(void *self, void *cmd, void *eaglCtx);
 typedef void *(*PicassoCiEaglOptsImp)(void *self, void *cmd, void *eaglCtx, CFDictionaryRef opts);
+typedef void *(*PicassoEaglInitApiImp)(void *self, void *cmd, uintptr_t api);
+typedef void *(*PicassoEaglInitSgImp)(void *self, void *cmd, uintptr_t api, void *sg);
+
+static struct PicassoCamClient gHookTraceCam;
+static int gHookTraceOpen;
+static uint32_t gHookHitMask;
 
 static PicassoCiClsOptsImp gCiOrigClsWithOpts;
 static PicassoCiClsNoArgImp gCiOrigClsNoArg;
 static PicassoCiClsOptsImp gCiOrigInstInitWithOpts;
+static PicassoCiClsNoArgImp gCiOrigInstInit;
+static PicassoCiEaglImp gCiOrigClsEagl;
 static PicassoCiEaglOptsImp gCiOrigClsEaglOpts;
+static PicassoCiEaglImp gCiOrigInstEagl;
+static PicassoCiEaglOptsImp gCiOrigInstEaglOpts;
+static PicassoEaglInitApiImp gEaglOrigInitApi;
+static PicassoEaglInitSgImp gEaglOrigInitSg;
+
 static void *gSelCiCtxWithOpts;
+static void *gSelCiInitWithOpts;
 static CFStringRef *gCiSwKey;
+
+static void trace_hook_once(uint32_t bit, const char *tag) {
+    if (gHookTraceOpen && bit < 32u && !(gHookHitMask & (1u << bit))) {
+        gHookHitMask |= (1u << bit);
+        trace_tag(&gHookTraceCam, 20u, bit, gHookHitMask, 0, tag);
+    }
+}
 
 static CFDictionaryRef picasso_make_sw_ci_opts(CFDictionaryRef inOpts) {
     CFMutableDictionaryRef m = inOpts
@@ -1206,6 +1242,7 @@ static CFDictionaryRef picasso_make_sw_ci_opts(CFDictionaryRef inOpts) {
 }
 
 static void *picasso_ci_cls_with_opts(void *cls, void *cmd, CFDictionaryRef opts) {
+    trace_hook_once(0u, "CI_CLS_OPTS");
     CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
     void *res = gCiOrigClsWithOpts ? gCiOrigClsWithOpts(cls, cmd, sw ? sw : opts) : NULL;
     if (sw) CFRelease(sw);
@@ -1213,6 +1250,7 @@ static void *picasso_ci_cls_with_opts(void *cls, void *cmd, CFDictionaryRef opts
 }
 
 static void *picasso_ci_cls_noarg(void *cls, void *cmd) {
+    trace_hook_once(1u, "CI_CLS_NOARG");
     if (gCiOrigClsWithOpts && gSelCiCtxWithOpts) {
         CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
         void *res = gCiOrigClsWithOpts(cls, gSelCiCtxWithOpts, sw);
@@ -1223,6 +1261,7 @@ static void *picasso_ci_cls_noarg(void *cls, void *cmd) {
 }
 
 static void *picasso_ci_inst_init_with_opts(void *self, void *cmd, CFDictionaryRef opts) {
+    trace_hook_once(2u, "CI_INIT_OPTS");
     CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
     void *res = gCiOrigInstInitWithOpts ? gCiOrigInstInitWithOpts(self, cmd, sw ? sw : opts) : NULL;
     if (sw) CFRelease(sw);
@@ -1231,6 +1270,7 @@ static void *picasso_ci_inst_init_with_opts(void *self, void *cmd, CFDictionaryR
 
 static void *picasso_ci_cls_eagl_opts(void *cls, void *cmd, void *eaglCtx, CFDictionaryRef opts) {
     (void)eaglCtx;
+    trace_hook_once(3u, "CI_CLS_EAGL_O");
     if (gCiOrigClsWithOpts && gSelCiCtxWithOpts) {
         CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
         void *res = gCiOrigClsWithOpts(cls, gSelCiCtxWithOpts, sw ? sw : opts);
@@ -1238,6 +1278,70 @@ static void *picasso_ci_cls_eagl_opts(void *cls, void *cmd, void *eaglCtx, CFDic
         return res;
     }
     return gCiOrigClsEaglOpts ? gCiOrigClsEaglOpts(cls, cmd, eaglCtx, opts) : NULL;
+}
+
+static void *picasso_ci_inst_init(void *self, void *cmd) {
+    trace_hook_once(4u, "CI_INIT");
+    if (gCiOrigInstInitWithOpts && gSelCiInitWithOpts) {
+        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
+        void *res = gCiOrigInstInitWithOpts(self, gSelCiInitWithOpts, sw);
+        if (sw) CFRelease(sw);
+        return res;
+    }
+    return gCiOrigInstInit ? gCiOrigInstInit(self, cmd) : NULL;
+}
+
+static void *picasso_ci_cls_eagl(void *cls, void *cmd, void *eaglCtx) {
+    (void)eaglCtx;
+    trace_hook_once(5u, "CI_CLS_EAGL");
+    if (gCiOrigClsWithOpts && gSelCiCtxWithOpts) {
+        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
+        void *res = gCiOrigClsWithOpts(cls, gSelCiCtxWithOpts, sw);
+        if (sw) CFRelease(sw);
+        return res;
+    }
+    return gCiOrigClsEagl ? gCiOrigClsEagl(cls, cmd, eaglCtx) : NULL;
+}
+
+static void *picasso_ci_inst_eagl(void *self, void *cmd, void *eaglCtx) {
+    (void)eaglCtx;
+    trace_hook_once(6u, "CI_INST_EAGL");
+    if (gCiOrigInstInitWithOpts && gSelCiInitWithOpts) {
+        CFDictionaryRef sw = picasso_make_sw_ci_opts(NULL);
+        void *res = gCiOrigInstInitWithOpts(self, gSelCiInitWithOpts, sw);
+        if (sw) CFRelease(sw);
+        return res;
+    }
+    return gCiOrigInstEagl ? gCiOrigInstEagl(self, cmd, eaglCtx) : NULL;
+}
+
+static void *picasso_ci_inst_eagl_opts(void *self, void *cmd, void *eaglCtx, CFDictionaryRef opts) {
+    (void)eaglCtx;
+    trace_hook_once(7u, "CI_INST_EAGL_O");
+    if (gCiOrigInstInitWithOpts && gSelCiInitWithOpts) {
+        CFDictionaryRef sw = picasso_make_sw_ci_opts(opts);
+        void *res = gCiOrigInstInitWithOpts(self, gSelCiInitWithOpts, sw ? sw : opts);
+        if (sw) CFRelease(sw);
+        return res;
+    }
+    return gCiOrigInstEaglOpts ? gCiOrigInstEaglOpts(self, cmd, eaglCtx, opts) : NULL;
+}
+
+static void *picasso_eagl_init_api(void *self, void *cmd, uintptr_t api) {
+    (void)self;
+    (void)cmd;
+    (void)api;
+    trace_hook_once(8u, "EAGL_INIT_API");
+    return NULL;
+}
+
+static void *picasso_eagl_init_sg(void *self, void *cmd, uintptr_t api, void *sg) {
+    (void)self;
+    (void)cmd;
+    (void)api;
+    (void)sg;
+    trace_hook_once(9u, "EAGL_INIT_SG");
+    return NULL;
 }
 #endif
 
@@ -1398,11 +1502,9 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
         }
         trace_tag(&dev->cam, 14u, (uint32_t)((uint64_t)cacheSlide >> 32),
                   (uint32_t)((uint64_t)cacheSlide & 0xffffffffu), 0, "CACHE_SLIDE");
-        if (cacheSlide != 0u) {
-            const uint32_t *insns = (const uint32_t *)(cacheSlide + 0x194b38570ULL);
-            for (uint32_t k = 0; k < 4u; ++k) {
-                trace_tag(&dev->cam, 18u, k, insns[2u * k], (int32_t)insns[2u * k + 1u], "CI_INSN");
-            }
+
+        if (!gHookTraceOpen && picasso_cam_client_open(&gHookTraceCam, kPicassoCameraConnectControl) == 0) {
+            gHookTraceOpen = 1;
         }
 
         void *(*pMTLCreate)(void) = (void *(*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
@@ -1432,6 +1534,7 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
                 if (ciCls) {
                     gCiSwKey = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCIContextUseSoftwareRenderer");
                     gSelCiCtxWithOpts = pSelRegisterName("contextWithOptions:");
+                    gSelCiInitWithOpts = pSelRegisterName("initWithOptions:");
 
                     void *mClsOpts = pClassGetClassMethod(ciCls, gSelCiCtxWithOpts);
                     if (mClsOpts) {
@@ -1451,27 +1554,88 @@ int32_t H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef opti
                         }
                     }
 
-                    void *mInstInit = pClassGetInstMethod(ciCls, pSelRegisterName("initWithOptions:"));
-                    if (mInstInit) {
-                        gCiOrigInstInitWithOpts = (PicassoCiClsOptsImp)pMethodGetImp(mInstInit);
+                    void *mInstInitOpts = pClassGetInstMethod(ciCls, gSelCiInitWithOpts);
+                    if (mInstInitOpts) {
+                        gCiOrigInstInitWithOpts = (PicassoCiClsOptsImp)pMethodGetImp(mInstInitOpts);
                         if (gCiOrigInstInitWithOpts) {
-                            (void)pMethodSetImp(mInstInit, (void *)picasso_ci_inst_init_with_opts);
+                            (void)pMethodSetImp(mInstInitOpts, (void *)picasso_ci_inst_init_with_opts);
                             hookMask |= (1u << 2);
                         }
                     }
 
-                    void *mClsEagl = pClassGetClassMethod(ciCls, pSelRegisterName("contextWithEAGLContext:options:"));
-                    if (mClsEagl) {
-                        gCiOrigClsEaglOpts = (PicassoCiEaglOptsImp)pMethodGetImp(mClsEagl);
+                    void *mClsEaglOpts = pClassGetClassMethod(ciCls, pSelRegisterName("contextWithEAGLContext:options:"));
+                    if (mClsEaglOpts) {
+                        gCiOrigClsEaglOpts = (PicassoCiEaglOptsImp)pMethodGetImp(mClsEaglOpts);
                         if (gCiOrigClsEaglOpts) {
-                            (void)pMethodSetImp(mClsEagl, (void *)picasso_ci_cls_eagl_opts);
+                            (void)pMethodSetImp(mClsEaglOpts, (void *)picasso_ci_cls_eagl_opts);
                             hookMask |= (1u << 3);
+                        }
+                    }
+
+                    void *mInstInit = pClassGetInstMethod(ciCls, pSelRegisterName("init"));
+                    if (mInstInit) {
+                        gCiOrigInstInit = (PicassoCiClsNoArgImp)pMethodGetImp(mInstInit);
+                        if (gCiOrigInstInit) {
+                            (void)pMethodSetImp(mInstInit, (void *)picasso_ci_inst_init);
+                            hookMask |= (1u << 4);
+                        }
+                    }
+
+                    void *mClsEagl = pClassGetClassMethod(ciCls, pSelRegisterName("contextWithEAGLContext:"));
+                    if (mClsEagl) {
+                        gCiOrigClsEagl = (PicassoCiEaglImp)pMethodGetImp(mClsEagl);
+                        if (gCiOrigClsEagl) {
+                            (void)pMethodSetImp(mClsEagl, (void *)picasso_ci_cls_eagl);
+                            hookMask |= (1u << 5);
+                        }
+                    }
+
+                    void *mInstEagl = pClassGetInstMethod(ciCls, pSelRegisterName("initWithEAGLContext:"));
+                    if (mInstEagl) {
+                        gCiOrigInstEagl = (PicassoCiEaglImp)pMethodGetImp(mInstEagl);
+                        if (gCiOrigInstEagl) {
+                            (void)pMethodSetImp(mInstEagl, (void *)picasso_ci_inst_eagl);
+                            hookMask |= (1u << 6);
+                        }
+                    }
+
+                    void *mInstEaglOpts = pClassGetInstMethod(ciCls, pSelRegisterName("initWithEAGLContext:options:"));
+                    if (mInstEaglOpts) {
+                        gCiOrigInstEaglOpts = (PicassoCiEaglOptsImp)pMethodGetImp(mInstEaglOpts);
+                        if (gCiOrigInstEaglOpts) {
+                            (void)pMethodSetImp(mInstEaglOpts, (void *)picasso_ci_inst_eagl_opts);
+                            hookMask |= (1u << 7);
+                        }
+                    }
+                }
+
+                void *eaglCls = pObjcGetClass("EAGLContext");
+                if (!eaglCls) {
+                    (void)dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_LAZY | RTLD_GLOBAL);
+                    eaglCls = pObjcGetClass("EAGLContext");
+                }
+                if (eaglCls) {
+                    void *mEaglApi = pClassGetInstMethod(eaglCls, pSelRegisterName("initWithAPI:"));
+                    if (mEaglApi) {
+                        gEaglOrigInitApi = (PicassoEaglInitApiImp)pMethodGetImp(mEaglApi);
+                        if (gEaglOrigInitApi) {
+                            (void)pMethodSetImp(mEaglApi, (void *)picasso_eagl_init_api);
+                            hookMask |= (1u << 8);
+                        }
+                    }
+
+                    void *mEaglSg = pClassGetInstMethod(eaglCls, pSelRegisterName("initWithAPI:sharegroup:"));
+                    if (mEaglSg) {
+                        gEaglOrigInitSg = (PicassoEaglInitSgImp)pMethodGetImp(mEaglSg);
+                        if (gEaglOrigInitSg) {
+                            (void)pMethodSetImp(mEaglSg, (void *)picasso_eagl_init_sg);
+                            hookMask |= (1u << 9);
                         }
                     }
                 }
             }
         }
-        trace_tag(&dev->cam, 19u, hookMask, (uint32_t)hasMtl, 0, "CI_SW_HOOK");
+        trace_tag(&dev->cam, 19u, hookMask, (uint32_t)hasMtl, gHookTraceOpen, "CI_SW_HOOK");
     }
 #endif
     *outDevice = figDev;
