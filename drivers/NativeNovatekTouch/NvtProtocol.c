@@ -362,8 +362,8 @@ int nvt_download_firmware(struct nvt_chip *c, const struct nvt_fw *fw) {
         c->dl_attempt = attempt + 1;
 #define NVT_STAGE(n, expr) do { c->dl_stage = (n); ret = (expr); if (ret) { c->dl_rc = ret; goto failed; } } while (0)
         NVT_STAGE(1, bootloader_reset(c));
-        NVT_STAGE(2, set_bld_crc(c, fw));
-        NVT_STAGE(3, write_firmware(c, fw));
+        NVT_STAGE(2, write_firmware(c, fw));
+        NVT_STAGE(3, set_bld_crc(c, fw));
         NVT_STAGE(4, enable_bld_crc(c));
         if (c->skip_fw_crc) {
             NVT_STAGE(5, nvt_write_byte(c, c->map->event_buf + NVT_EVENT_RESET_COMPLETE, 0));

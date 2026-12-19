@@ -63,6 +63,8 @@ extern const uint8_t native_novatek_touch_firmware[] __attribute__((weak_import)
 extern const uint32_t native_novatek_touch_firmware_size __attribute__((weak_import));
 extern const uint8_t native_novatek_touch_firmware_alt[] __attribute__((weak_import));
 extern const uint32_t native_novatek_touch_firmware_alt_size __attribute__((weak_import));
+extern const uint8_t native_novatek_touch_firmware_alt2[] __attribute__((weak_import));
+extern const uint32_t native_novatek_touch_firmware_alt2_size __attribute__((weak_import));
 }
 
 namespace {
@@ -355,7 +357,7 @@ bool enableClocks(Session &s) {
         pinConfig(s, TB_GPIO_SPI_MISO, TB_PIN_CFG_SPI);
         pinConfig(s, TB_GPIO_SPI_MOSI, TB_PIN_CFG_SPI);
         pinConfig(s, TB_GPIO_SPI_CS, TB_PIN_CFG_SPI_CS);
-        unsigned irqPull = TB_PULL_UP;
+        unsigned irqPull = TB_PULL_NONE;
         PE_parse_boot_argn("sheng-touch-irq-pull", &irqPull, sizeof irqPull);
         if (irqPull > TB_PULL_UP) irqPull = TB_PULL_UP;
         pinConfig(s, TB_GPIO_RESET, TB_PIN_CFG_RESET);
@@ -491,9 +493,9 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
     __attribute__((weak_import));
 bool armTouchIrq(Session &s, uint32_t *outCfg) {
     if (gSkipTlmm) { native_novatek_touch_irq_stats[0] = 3; return false; }   // no TLMM: poll only
-    unsigned irqEdge = 2;   // 1=rising, 2=falling (default for 1366e89f), 3=both
+    unsigned irqEdge = 1;   // 1=rising (default matching Linux IRQF_TRIGGER_RISING), 2=falling, 3=both
     PE_parse_boot_argn("sheng-touch-irq-edge", &irqEdge, sizeof irqEdge);
-    if (irqEdge < 1 || irqEdge > 3) irqEdge = 2;
+    if (irqEdge < 1 || irqEdge > 3) irqEdge = 1;
     const uint32_t detect = irqEdge == 1 ? TB_TLMM_INTR_DETECT_RISING
                           : irqEdge == 3 ? TB_TLMM_INTR_DETECT_BOTH
                                          : TB_TLMM_INTR_DETECT_FALLING;
@@ -520,12 +522,19 @@ const uint8_t *probeFirmware(size_t &size) {
     if (fwSel == 1 && &native_novatek_touch_firmware_alt && &native_novatek_touch_firmware_alt_size &&
         native_novatek_touch_firmware_alt_size) {
         size = native_novatek_touch_firmware_alt_size;
-        printf("PICASSO_NVT fw-select alt=1 size=%u\n", static_cast<unsigned>(size));
+        printf("PICASSO_NVT fw-select sel=1 size=%u\n", static_cast<unsigned>(size));
         return native_novatek_touch_firmware_alt;
+    }
+    if (fwSel == 2 && &native_novatek_touch_firmware_alt2 && &native_novatek_touch_firmware_alt2_size &&
+        native_novatek_touch_firmware_alt2_size) {
+        size = native_novatek_touch_firmware_alt2_size;
+        printf("PICASSO_NVT fw-select sel=2 size=%u\n", static_cast<unsigned>(size));
+        return native_novatek_touch_firmware_alt2;
     }
     if (&native_novatek_touch_firmware && &native_novatek_touch_firmware_size &&
         native_novatek_touch_firmware_size) {
         size = native_novatek_touch_firmware_size;
+        printf("PICASSO_NVT fw-select sel=0 size=%u\n", static_cast<unsigned>(size));
         return native_novatek_touch_firmware;
     }
     size = 0;
@@ -853,6 +862,16 @@ bool runStage4(Session &s, unsigned stage) {
         printf("PICASSO_NVT delay-ms=%u\n", delayMs);
         IOSleep(delayMs);
     }
+    unsigned engRst = 1;
+    PE_parse_boot_argn("sheng-touch-eng-rst", &engRst, sizeof engRst);
+    if (engRst && !gSkipTlmm) {
+        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, 0);
+        IODelay(1000);
+        const int erc = nvt_write_byte(&s.chip, s.chip.map->eng_rst, 0x5a);
+        wr32(tlmmPin(s, TB_GPIO_RESET), TB_TLMM_IO_OFFSET, TB_TLMM_IO_OUT);
+        IOSleep(10);
+        printf("PICASSO_NVT eng-rst rc=%d\n", erc);
+    }
     PE_parse_boot_argn("sheng-touch-nofwcrc", &noFwCrc, sizeof noFwCrc);
     s.chip.skip_fw_crc = noFwCrc ? 1u : 0u;
     rc = nvt_download_firmware(&s.chip, &fw);
@@ -901,6 +920,25 @@ bool runStage4(Session &s, unsigned stage) {
         // A geometry mismatch would decode the matrix with the wrong stride; refuse rather than report garbage.
         fail(43, -22);
         return false;
+    }
+    {
+        uint8_t st = 0;
+        unsigned poll = 0;
+        for (; poll < 50; ++poll) {
+            if (!nvt_read(&s.chip, s.chip.map->event_buf + NVT_EVENT_RESET_COMPLETE, &st, 1) &&
+                st >= 0xa3 && st <= 0xaf) {
+                break;
+            }
+            IOSleep(10);
+        }
+        printf("PICASSO_NVT normal-wait rst=%02x after=%ums\n", st, poll * 10u);
+        uint8_t rBld = 0, rDma = 0, rEn = 0, rFast = 0;
+        (void)nvt_read(&s.chip, s.chip.map->bld_ilm_dlm_crc, &rBld, 1);
+        (void)nvt_read(&s.chip, s.chip.map->dma_crc_flag, &rDma, 1);
+        (void)nvt_read(&s.chip, s.chip.map->bld_crc_en, &rEn, 1);
+        (void)nvt_read(&s.chip, s.chip.map->spi_rd_fast, &rFast, 1);
+        printf("PICASSO_NVT regs bld_crc=%02x dma_crc=%02x crc_en=%02x rd_fast=%02x\n",
+               rBld, rDma, rEn, rFast);
     }
     setStage(4);
     if (stage >= 4) frameLoop(s, fw, legacy != 0);

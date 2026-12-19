@@ -98,6 +98,10 @@ jobs:
         run: |
           python3 scripts/fetch-picasso-touch-firmware.py --output out/picasso/novatek/firmware.bin
           echo "NOVATEK_TOUCH_FW=$PWD/out/picasso/novatek/firmware.bin" >> "$GITHUB_ENV"
+          echo "NOVATEK_TOUCH_FW_ALT=$PWD/firmware/touch/novatek_nt36672c_g7a_fw01_alt.bin" >> "$GITHUB_ENV"
+          echo "NOVATEK_TOUCH_FW_ALT2=$PWD/firmware/touch/novatek_nt36672c_g7a_fw02_alt.bin" >> "$GITHUB_ENV"
+          test -s firmware/touch/novatek_nt36672c_g7a_fw01_alt.bin
+          test -s firmware/touch/novatek_nt36672c_g7a_fw02_alt.bin
 
       - name: Prepare exact stock Adreno 620 firmware
         run: |
